@@ -177,15 +177,29 @@ def main():
             and soap_calls[-1]['action'] == 'Play', j)
         ms.pick_dlna_device = pick_forbidden
 
-        # 3.7 原画直推（direct）记录跳转仍保持 direct
+        # 3.7 原画直推（direct）记录跳转：改走 video copy 的 audio 档以支持起点偏移
         ms.remember_cast_context('item-2', dict(ctx, transcode=False, mode='direct',
                                                 quality='high', controlURL='http://192.0.2.50/direct',
                                                 display='原画电影'))
         st, j = api_call('/api/dlna/control', {'action': 'seek', 'position': 120})
-        chk('direct 记录跳转保持原画直推', st == 200 and j.get('itemId') == 'item-2'
+        chk('direct 记录跳转改走 audio 档（视频 copy + 起点）', st == 200 and j.get('itemId') == 'item-2'
             and calls[-1]['ctrl'] == 'http://192.0.2.50/direct'
+            and calls[-1]['start'] == 120
+            and calls[-1]['transcode'] is True
+            and calls[-1]['opts']['mode'] == 'audio', calls[-1:])
+        chk('跳转后记录更新为实际生效档位',
+            ms.load_last_cast().get('mode') == 'audio'
+            and ms.load_last_cast().get('transcode') is True
+            and ms.load_last_cast().get('position') == 120)
+        # 回到片头（position=0）时保留 direct
+        ms.remember_cast_context('item-2', dict(ctx, transcode=False, mode='direct',
+                                                quality='high', controlURL='http://192.0.2.50/direct',
+                                                display='原画电影'))
+        st, j = api_call('/api/dlna/control', {'action': 'seek', 'position': 0})
+        chk('direct 记录跳到 0 秒仍保持 direct', st == 200
             and calls[-1]['transcode'] is False
-            and calls[-1]['opts']['mode'] == 'direct', calls[-1:])
+            and calls[-1]['opts']['mode'] == 'direct'
+            and calls[-1]['start'] == 0, calls[-1:])
 
         # 3.8 参数缺失 → 400；无记录 → 404 no_cast
         st, j = api_call('/api/dlna/control', {'action': 'seek'})

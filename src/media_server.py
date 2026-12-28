@@ -4132,6 +4132,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             'subtitleMode': ctx.get('subtitleMode') or 'auto',
             'subtitleTrack': ctx.get('subtitleTrack') or 0,
         })
+        if opts['mode'] == 'direct' and target > 0:
+            # 原画直推地址没有时间偏移参数；跳转改用「仅转音频」档：
+            # 视频流原样 copy（不重编码），音频转 AAC，起点由 ffmpeg -ss 精确指定。
+            opts = normalize_cast_options({
+                'mode': 'audio',
+                'audioTrack': opts['audioTrack'],
+                'subtitleMode': opts['subtitleMode'],
+                'subtitleTrack': opts['subtitleTrack'],
+            })
         ctrl = str(ctx.get('controlURL') or '')
         svc = str(ctx.get('avService') or _DLNA_AVT_SVC)
         host = str(ctx.get('device') or urllib.parse.urlparse(ctrl).hostname or '')
@@ -4146,6 +4155,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         newctx['start'] = target
         newctx['position'] = target
         newctx['display'] = newctx.get('display') or ctx.get('title') or ''
+        newctx['transcode'] = bool(opts['transcode'])
+        newctx['mode'] = opts['mode']
+        newctx['quality'] = opts['quality']
+        newctx['audioTrack'] = opts['audioTrack']
+        newctx['subtitleMode'] = opts['subtitleMode']
+        newctx['subtitleTrack'] = opts['subtitleTrack']
         newctx['lastAction'] = 'seek'
         remember_cast_context(item, newctx)
         try:
