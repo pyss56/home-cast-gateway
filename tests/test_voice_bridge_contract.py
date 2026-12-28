@@ -106,6 +106,14 @@ cfg = {"tv_cast_enabled": True, "tv_cast_base": "http://127.0.0.1:18098"}
 parse_cases = [
     ("用电视看现在就出发", {"action": "play", "query": "现在就出发", "transcode": True}),
     ("用电视看现在就出发 原画", {"action": "play", "query": "现在就出发", "transcode": False}),
+    # 显式影视类型口令（不带“电视/投屏”也要走投屏，不能掉进点歌）
+    ("播放电影欢迎来龙餐馆", {"action": "play", "query": "欢迎来龙餐馆", "transcode": True}),
+    ("我想看电影《欢迎来龙餐馆》", {"action": "play", "query": "欢迎来龙餐馆", "transcode": True}),
+    ("播放电影 欢迎来龙餐馆 原画", {"action": "play", "query": "欢迎来龙餐馆", "transcode": False}),
+    ("用电视看电影欢迎来龙餐馆", {"action": "play", "query": "欢迎来龙餐馆", "transcode": True}),
+    ("播放电视剧庆余年", {"action": "play", "query": "庆余年", "transcode": True}),
+    ("播放电影", None),
+    ("播放电影主题曲", None),
     ("电视暂停", {"action": "pause"}),
     ("电视继续", {"action": "resume"}),
     ("停止投屏", {"action": "stop"}),
