@@ -167,6 +167,7 @@ a{color:inherit;text-decoration:none}
 .field input,.field select{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:9px 12px;outline:none;font-size:13px}
 .field input:focus,.field select:focus{border-color:var(--accent)}
 .field .hint{font-size:11px;color:var(--dim);margin-top:5px;line-height:1.5}
+.cfg-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px}
 .row2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .note{background:var(--note-bg);border:1px solid var(--note-line);border-radius:10px;padding:12px 14px;font-size:12px;color:var(--note-text);margin-bottom:16px;line-height:1.6}
 .note code{background:var(--note-code-bg);padding:1px 5px;border-radius:4px;font-family:Consolas,monospace;color:var(--note-code-text)}
@@ -425,13 +426,31 @@ button.ctrl{display:inline-flex;align-items:center;justify-content:center;gap:5p
     <div class="modal-head"><h3>服务器与界面设置</h3><button class="x" data-close="cfgOverlay">✕</button></div>
     <div class="note">
       本应用由 NAS 上的 <b>独立后端服务</b>（<code>media_server.py</code>，端口 <code>18098</code>）提供页面与 API。
-      后端通过同目录 <code>.env</code> 配置绿联 <code>9443/emby</code> 地址与媒体库账号，自动登录并注入鉴权；
+      后端支持 <b>Jellyfin</b> 与 <b>绿联影音中心</b>（Emby 兼容）两种上游，自动登录并注入鉴权；
       浏览器<b>零凭据、打开即用</b>，直链也不再携带 <code>api_key</code>。MKV+DTS/HEVC 由 <b>N100 QSV</b> 转 H.264/AAC 播放。
+    </div>
+    <div class="field" style="margin-bottom:12px">
+      <label>媒体服务器配置</label>
+      <div class="cfg-grid">
+        <select id="cfgMode">
+          <option value="jellyfin">Jellyfin</option>
+          <option value="ugreen">绿联影音中心（Emby 兼容）</option>
+        </select>
+        <input id="cfgUrl" placeholder="服务器 URL" autocomplete="off">
+        <input id="cfgUser" placeholder="账号 / 用户名" autocomplete="username">
+        <input id="cfgPass" type="password" placeholder="密码" autocomplete="new-password">
+      </div>
+      <input id="cfgApiKey" type="password" style="margin-top:8px" placeholder="Jellyfin API Key（可选）" autocomplete="off">
+      <div class="hint" id="cfgUpstreamHint">保存后后端自动重启；密码与 API Key 只写不回显，留空表示沿用已保存值。</div>
+      <div style="display:flex;align-items:center;gap:10px;margin-top:8px">
+        <button class="btn primary" id="btnSaveUpstream"><span>保存并重启后端</span></button>
+        <span id="cfgUpstreamMsg" style="font-size:12px;color:var(--muted)"></span>
+      </div>
     </div>
     <div class="field" style="margin-bottom:10px">
       <label>后端连接状态</label>
       <div id="cfgStatus" style="background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:11px 13px;font-size:12px;color:var(--muted);line-height:1.8"></div>
-      <div class="hint">账号与 9443 地址只在 NAS 的 <code>.env</code> 中维护；修改后重启 <code>home-cast-gateway</code> 容器即可生效，无需在浏览器重新配置。</div>
+      <div class="hint">连接信息来自当前 <code>.env</code>；修改上方配置并保存后自动重启生效，无需在浏览器重新配置。</div>
     </div>
     <div class="field" style="margin-bottom:10px">
       <label>界面主题</label>
@@ -520,15 +539,15 @@ button.ctrl{display:inline-flex;align-items:center;justify-content:center;gap:5p
     <div class="modal-head"><h3>架构与播放说明</h3><button class="x" data-close="nginxOverlay">✕</button></div>
     <div class="note">
       页面与 API 由 NAS 上的<b>单进程后端</b>（<code>media_server.py</code>，独立端口 <code>18098</code>）同源提供，<b>不再依赖 nginx 复杂反代</b>。
-      后端从同目录 <code>.env</code> 读取 <code>UGREEN_BASE=https://127.0.0.1:9443/emby</code> 与媒体库账号，自动登录、缓存 token、401 自动重登，并向所有请求注入鉴权；
+      后端从数据目录 <code>.env</code> 读取上游配置（默认 Jellyfin，可在「设置」里切换 Jellyfin / 绿联并保存），自动登录、缓存 token、401 自动重登，并向所有请求注入鉴权；
       浏览器<b>零凭据、打开即用</b>，直链也不含 <code>api_key</code>。媒体流代理透传 <code>Range/206</code>，「原画直连」可拖动。
-      <br><br><b>转码能力</b>：绿联影视中心本身 <code>SupportsTranscoding=false</code>（无 HLS/码率切换），后端内置 <b>N100 QSV 硬件转码</b>（<code>/transcode/</code>，ffmpeg h264_qsv + aac 直连 9443，不回绕 nginx），
+      <br><br><b>转码能力</b>：上游媒体库的 DLNA/网页播放不负责本项目的投屏档位与字幕策略，后端内置 <b>N100 QSV 硬件转码</b>（<code>/transcode/</code>，ffmpeg h264_qsv + aac，不经过 nginx），
       浏览器解不了的音轨（DTS/EAC3/AC3/TrueHD）会自动切「原画+AAC」：视频原样拷贝、只把音轨转成 AAC，画面无损且几乎不占 N100；HEVC/AV1 等视频才走 QSV 重编码。播放栏模式下拉按场景拆分：「原画（直连）/ 原画+AAC（仅转音频，视频无损）/ 转码·1080p / 720p / 480p（视频转码 H.264/AAC，按需降分辨率与码率）」。<b>投屏是否转码、音轨与字幕都在 Web 端统一设置</b>（播放器「声/字」按钮与投屏弹窗共用同一份设置，自动下一集沿用）；只有通过音箱语音推送、没有 Web 设置入口时才由服务端按默认策略转码（1080p 上限 + 自动烧录中文内封字幕）。
     </div>
     <pre id="nginxCode" style="background:#0a0d14;border:1px solid var(--line);border-radius:10px;padding:16px;font-family:Consolas,monospace;font-size:12px;color:#cfe0ff;overflow-x:auto;line-height:1.65"></pre>
     <div class="hint" style="margin-top:10px;color:var(--dim)">
       浏览器能否直接播放取决于编码：H.264 + AAC 在 MP4 中通常可播；MKV 容器内的 DTS / EAC3 / AC3 音频或 HEVC 视频，Chrome/Edge 原生多不支持。
-      绿联 <code>SupportsTranscoding=false</code> 无法服务端转码，此时用「外部播放器」唤起本地 VLC / PotPlayer，或选模式下拉由后端转码。
+      浏览器不支持片源编码时，用「外部播放器」唤起本地 VLC / PotPlayer，或选模式下拉由后端转码。
     </div>
     <div class="modal-foot"><button class="btn" id="btnCopyNginx">复制配置摘要</button></div>
   </div>
@@ -2063,12 +2082,76 @@ function setupPlayerEvents(){
 }
 
 /* ---------- Connection & Diagnostics ---------- */
+let upstreamCfg=null;
+function fillUpstreamProfile(mode){
+  const p=((upstreamCfg&&upstreamCfg.profiles)||{})[mode]||{};
+  const isJf=mode==='jellyfin';
+  $('#cfgUrl').value=p.url||'';$('#cfgUser').value=p.username||'';
+  $('#cfgPass').value='';$('#cfgApiKey').value='';
+  $('#cfgApiKey').style.display=isJf?'':'none';
+  $('#cfgPass').placeholder=p.hasPassword?'密码已配置（留空不修改）':(isJf?'密码（与 API Key 二选一）':'密码');
+  $('#cfgApiKey').placeholder=p.hasApiKey?'API Key 已配置（留空不修改）':'Jellyfin API Key（可选）';
+  const active=upstreamCfg&&upstreamCfg.mode===mode;
+  $('#cfgUpstreamHint').textContent=(active?'当前上游：':'切换到：')+(isJf?'Jellyfin':'绿联影音中心')+
+    '；保存后后端自动重启。密码与 API Key 只写不回显，留空沿用已保存值。';
+  $('#cfgUpstreamMsg').textContent='';
+}
+async function loadUpstreamForm(){
+  try{
+    const r=await fetch('/api/upstream',{cache:'no-store'});
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    const j=await r.json();
+    if(!j||!j.ok)throw new Error((j&&j.error)||'读取配置失败');
+    upstreamCfg=j;
+    $('#cfgMode').value=j.mode==='ugreen'?'ugreen':'jellyfin';
+    fillUpstreamProfile($('#cfgMode').value);
+  }catch(e){
+    $('#cfgUpstreamMsg').textContent='配置读取失败：'+e.message;
+  }
+}
+async function waitBackendRestart(mode,msgEl){
+  await new Promise(r=>setTimeout(r,1800));
+  for(let i=0;i<40;i++){
+    try{
+      const r=await fetch('/health',{cache:'no-store'});
+      if(r.ok){
+        const j=await r.json();
+        if(j&&j.ok&&j.upstreamMode===mode)return;
+      }
+    }catch(e){}
+    if(msgEl)msgEl.textContent='后端重启中…（'+(i+1)+'s）';
+    await new Promise(r=>setTimeout(r,1000));
+  }
+  throw new Error('后端重启超时，请稍后刷新页面');
+}
+async function saveUpstreamConfig(){
+  const btn=$('#btnSaveUpstream'),msgEl=$('#cfgUpstreamMsg');
+  const mode=$('#cfgMode').value;
+  const payload={mode,url:$('#cfgUrl').value.trim(),username:$('#cfgUser').value.trim(),
+    password:$('#cfgPass').value,apiKey:mode==='jellyfin'?$('#cfgApiKey').value:''};
+  msgEl.textContent='正在校验服务器与账号…';
+  btn.disabled=true;
+  try{
+    const r=await fetch('/api/upstream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    let j={};try{j=await r.json();}catch(e){}
+    if(!r.ok||!j.ok)throw new Error((j&&j.error)||('HTTP '+r.status));
+    msgEl.textContent='已保存，等待后端重启…';
+    await waitBackendRestart(mode,msgEl);
+    toast('服务器配置已保存，后端已重启');
+    location.reload();
+  }catch(e){
+    btn.disabled=false;
+    msgEl.textContent='';
+    toast('保存失败：'+e.message);
+  }
+}
 function openCfg(){
   $('#cfgTheme').value=getTheme();
   $('#cfgStatus').innerHTML='服务器：<b>'+esc(cfg.serverName||'—')+'</b> · 账号：<b>'+esc(cfg.username||'—')+'</b> · UserId：<code>'+esc(cfg.userId||'—')+'</code><br>'
     +'状态：'+(cfg.demo?'<span style="color:var(--warn)">演示模式</span>':(cfg.token?'<span style="color:var(--ok)">已连接（后端 env 自动鉴权）</span>':'<span style="color:var(--err)">未连接</span>'))
     +' · 端口：<code>'+esc(location.port||'80')+'</code>';
   $('#cfgOverlay').classList.add('open');
+  loadUpstreamForm();
 }
 async function testAndConnect(){
   const ok=await bootstrap();
@@ -2137,11 +2220,12 @@ async function runDiag(){
 }
 const NGINX_CONF=`# 实测生效链路（2026-12-25 env 独立端口架构）
 # Web 播放器直连： http://<nas>:18098   (单进程后端，同源、零凭据、无 /emby)
-# 后端程序：       <DEPLOY_DIR>/media_server.py
-# 后端配置：       <DEPLOY_DIR>/.env (chmod 600)
-#   UGREEN_BASE=https://127.0.0.1:9443/emby
-#   UGREEN_USER=<媒体库账号>
-#   UGREEN_PASS=<媒体库口令>
+# 后端程序：       镜像内 /app/media_server.py（容器 home-cast-gateway）
+# 后端配置：       数据卷 data/.env (chmod 600)，也可在页面「设置」中修改
+#   UPSTREAM_MODE=jellyfin
+#   JELLYFIN_BASE=http://127.0.0.1:8096
+#   JELLYFIN_API_KEY=<Jellyfin API Key>
+#   JELLYFIN_USERNAME=<Jellyfin 用户名>
 #   HOST=0.0.0.0
 #   PORT=18098
 # docker:          docker logs home-cast-gateway
@@ -2223,6 +2307,8 @@ function init(){
   $('#choiceReset').onclick=()=>{setPlayPref('ask');toast('已恢复每次播放时询问');};
   $('#btnProbePlayer').onclick=probeLocalPlayer;
   $('#btnCfg').onclick=openCfg;$('#btnCfgSide').onclick=openCfg;
+  $('#cfgMode').onchange=()=>fillUpstreamProfile($('#cfgMode').value);
+  $('#btnSaveUpstream').onclick=saveUpstreamConfig;
   $('#btnDiag').onclick=openDiag;$('#btnDiagSide').onclick=openDiag;
   $('#btnRunDiag').onclick=runDiag;
   $('#btnDemo').onclick=()=>{cfg.demo=true;cfg.token='';cfg.userId='';saveCfg();renderStatus();closeModal('cfgOverlay');navigate('home');toast('已切换到演示模式');};

@@ -22,6 +22,11 @@
 
 语音桥像配 Subsonic 一样只需 `tv_cast_base` + `tv_cast_api_key` 两项；上游是 Jellyfin 还是绿联由 NAS `.env` 的 `UPSTREAM_MODE` 决定，语音桥零感知。**什么时候可以退掉 18098**：电视侧换成可安装客户端（Jellyfin App / 盒子 / Chromecast 等），或上游 DLNA 插件成熟到能稳定指定档位与自动续集。
 
+**媒体文件处理分工（Jellyfin 模式）**：
+- 媒体库扫描、元数据、搜索、分集与媒体条目路径来自 Jellyfin API；Jellyfin 与网关挂载同一批媒体目录（Jellyfin 可写、网关只读映射到 `/media/*`，用 `JELLYFIN_PATH_MAP` 对齐路径）。
+- Web「原画直连」与 Web 转码：媒体字节经 Jellyfin 的 `/videos/{id}/stream.mp4` 提供（网关代理 Range，转码 ffmpeg 输入也是 Jellyfin HTTP 流）；网关负责鉴权/签名、档位音轨字幕选择、QSV 转码与本地进度。
+- 电视 DLNA 投屏 `/dlna/{id}`：本项目 ffmpeg **直接读取挂载的 `/media/*` 文件**做 QSV 转码和字幕烧录，只向 Jellyfin 查条目路径/元数据；`/api/tracks` 与字幕抽取同样直接探测本地挂载文件。因此 Jellyfin 仍然必需（列表、元数据、Web 播放与条目路径都依赖它），但电视投屏的转码不占用 Jellyfin 转码能力。
+
 ## 目录
 
 | 路径 | 说明 |
@@ -42,8 +47,8 @@
 
 | 位置 | media_server.py | index.html |
 |---|---|---|
-| 线上 NAS（Docker 容器 `home-cast-gateway`） | `df82a9982065d1ce68982e2cd37227e3`（已上线） | `564817db6793737584f2d108240c1bae`（已上线） |
-| `src/` 工作副本 | `df82a9982065d1ce68982e2cd37227e3`（与线上一致） | `564817db6793737584f2d108240c1bae`（与线上一致） |
+| 线上 NAS（Docker 容器 `home-cast-gateway`） | `94067c778ba065a39d9097de89b61267`（已上线） | `073e96a09232331145975c67f3d385bc`（已上线） |
+| `src/` 工作副本 | `94067c778ba065a39d9097de89b61267`（与线上一致） | `073e96a09232331145975c67f3d385bc`（与线上一致） |
 | `snapshots/` | `_live_media_server.py`（切 Jellyfin 前的线上备份）、`_media_server_current.py` | `_live_index.html`、`_index_current.html` |
 
 ## 部署
@@ -89,6 +94,8 @@ docker compose exec home-cast-gateway vainfo | head -n 12   # 应显示 iHD 驱�
 UPSTREAM_MODE=jellyfin
 JELLYFIN_BASE=http://127.0.0.1:8096
 JELLYFIN_API_KEY=<Jellyfin API Key>
+# 可选：不用 API Key 时改用账号密码登录 Jellyfin
+# JELLYFIN_PASSWORD=<Jellyfin 密码>
 JELLYFIN_USER_ID=<Jellyfin 用户 ID>
 JELLYFIN_USERNAME=<Jellyfin 用户名>
 # Jellyfin 容器内路径 => 网关可读路径（容器部署对应 /media/* 挂载点）
@@ -109,7 +116,8 @@ UPSTREAM_PROGRESS_REPORT=0
 
 配置只在 NAS 的数据目录 `/path/to/home-cast-gateway/data/.env`（`chmod 600`）：
 - **本项目独立鉴权**：`WEB_PASSWORD`（访问口令，空 = 不启用，仅内网测试；设置后全路由门禁 + HttpOnly Cookie + 流签名）、`VOICE_API_KEY`（语音桥/HA 程序调用 `/api/voice/cast`、`/api/dlna/control` 的 `X-API-Key`）、`PUBLIC_STREAM_BASE`（可选，公网流地址前缀）、`PUBLIC_HOSTS`（可选，额外公网主机名）、`STREAM_SIGN_TTL`（默认 12h，媒体流/电视投屏链接）、`CAST_LINK_SIGN_TTL`（默认 2h，公网分享链接，自动收敛不超过 `STREAM_SIGN_TTL`）、`AUTH_SECRET`（可选，留空由口令派生）
-- **上游 Jellyfin**：`UPSTREAM_MODE=jellyfin`、`JELLYFIN_BASE`、`JELLYFIN_API_KEY`、`JELLYFIN_USER_ID`、`JELLYFIN_USERNAME`、`JELLYFIN_PATH_MAP`（媒体路径映射，见下）
+- **页面配置上游**：设置弹窗「媒体服务器配置」可选择 `Jellyfin` / `绿联影音中心`，填写 URL、账号、密码或 Jellyfin API Key；保存前先校验连通与凭据，成功后原子更新 `.env` 并原地重启后端生效。密钥只写不回显（GET `/api/upstream` 只返回地址、账号和是否已配置密钥，留空表示沿用已保存值）；启用 `WEB_PASSWORD` 时仅网页登录态可保存，并拒绝跨站请求。
+- **上游 Jellyfin**：`UPSTREAM_MODE=jellyfin`、`JELLYFIN_BASE`、`JELLYFIN_API_KEY`（或 `JELLYFIN_PASSWORD` + `JELLYFIN_USERNAME` 账号密码登录）、`JELLYFIN_USER_ID`、`JELLYFIN_USERNAME`、`JELLYFIN_PATH_MAP`（媒体路径映射，见下）
 - **上游绿联回退**：`UPSTREAM_MODE=ugreen`、`UGREEN_BASE`、`UGREEN_USER`、`UGREEN_PASS`
 - **进度**：`UPSTREAM_PROGRESS_REPORT`（默认 `0`，只记本地 `.play_progress.json`；设为 `1` 才回写上游，一般不要开）
 - **通用**：`HOST`、`PORT`、`FFMPEG`、`FFPROBE`、可选 `DLNA_STREAM_HOST`、`UGREEN_HTTPS_HOSTS`；容器部署通过环境变量 `ENV_FILE`（默认 `/data/.env`）与 `STATE_DIR`（默认 `/data`）定位配置和状态目录
@@ -156,6 +164,7 @@ Jellyfin 容器内媒体路径到运行环境可读路径的映射由部署侧 `
 - 前端：`node tests/test_cast_pref_frontend.mjs`（本地 `src/index.html` + 拦截 API，无需 NAS）；`node tests/test_webcast_frontend.mjs`（默认取本机 `http://127.0.0.1:18098/index.html`，要测线上时用 `WEB_PLAYER_URL=http://<NAS_IP>:18098 node tests/test_webcast_frontend.mjs`）。
 - 跨项目契约：`python3 tests/test_voice_bridge_contract.py`（34 项，加载真实 `tv_player.py`）。
 - 签名与鉴权专项：`python3 tests/test_stream_sign.py`（自动在临时目录生成假 `.env`，纯离线验证 HMAC 覆盖路径/查询参数/过期时间、`CAST_LINK_SIGN_TTL`、401 门禁、登录 Cookie；设 `UGW_SIGN_HTTP=1` 可加跑本地 HTTP 端到端用例）。
+- 页面配置上游：`python3 tests/test_upstream_config.py`（离线假上游验证 `.env` 原子更新/备份、Jellyfin API Key 与账号密码、绿联账号密码校验、`/api/upstream` GET 不泄露密钥、错误凭据不落盘）。
 
 ## 与语音桥的衔接契约
 

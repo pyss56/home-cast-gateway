@@ -56,7 +56,7 @@ UPSTREAM = (ENV.get('JELLYFIN_BASE') if IS_JELLYFIN
 if IS_JELLYFIN and not UPSTREAM:
     UPSTREAM = 'http://127.0.0.1:8096'
 USER = ENV.get('JELLYFIN_USERNAME', '') if IS_JELLYFIN else ENV.get('UGREEN_USER', '')
-PASS = ENV.get('UGREEN_PASS', '')
+PASS = (ENV.get('JELLYFIN_PASSWORD', '') if IS_JELLYFIN else ENV.get('UGREEN_PASS', '')).strip()
 API_KEY = ENV.get('JELLYFIN_API_KEY', '').strip() if IS_JELLYFIN else ''
 JF_USER_ID = ENV.get('JELLYFIN_USER_ID', '').strip() if IS_JELLYFIN else ''
 # Jellyfin 容器内媒体路径 -> 运行环境可读路径（供本机 ffmpeg / 字幕抽取直读）。
@@ -381,14 +381,21 @@ def login():
         return TOKEN
     url = UPSTREAM + '/Users/AuthenticateByName'
     data = json.dumps({'Username': USER, 'Pw': PASS, 'Password': PASS}).encode()
-    req = urllib.request.Request(url, data=data,
-                                 headers={'Content-Type': 'application/json'}, method='POST')
+    hdr = {'Content-Type': 'application/json'}
+    if IS_JELLYFIN:
+        hdr['Authorization'] = ('MediaBrowser Client="UgreenWebPlayer", '
+                                'Device="WebBrowser", DeviceId="ugreen-server", Version="1.0.0"')
+        hdr['X-Emby-Authorization'] = hdr['Authorization']
+    req = urllib.request.Request(url, data=data, headers=hdr, method='POST')
     with urllib.request.urlopen(req, context=SSL_CTX, timeout=20) as r:
         a = json.loads(r.read().decode('utf-8', 'ignore'))
     TOKEN = a['AccessToken']
     USER_ID = (a.get('User') or {}).get('Id', '')
     try:
-        req2 = urllib.request.Request(UPSTREAM + '/System/Info', headers={'X-Emby-Token': TOKEN})
+        req2 = urllib.request.Request(UPSTREAM + '/System/Info', headers={
+            'X-Emby-Token': TOKEN,
+            **({'Authorization': 'MediaBrowser Token="%s"' % TOKEN} if IS_JELLYFIN else {}),
+        })
         with urllib.request.urlopen(req2, context=SSL_CTX, timeout=10) as r:
             SERVER_NAME = json.loads(r.read().decode('utf-8', 'ignore')).get('ServerName', '')
     except Exception:
@@ -402,6 +409,178 @@ def ensure_token():
     if not TOKEN:
         login()
     return TOKEN
+
+
+# ---- 页面配置上游服务器（写 .env 后自重启） --------------------------------
+UPSTREAM_PROFILE_KEYS = {
+    'jellyfin': ('JELLYFIN_BASE', 'JELLYFIN_USERNAME', 'JELLYFIN_PASSWORD', 'JELLYFIN_API_KEY'),
+    'ugreen': ('UGREEN_BASE', 'UGREEN_USER', 'UGREEN_PASS'),
+}
+
+
+def upstream_config_payload():
+    """页面配置表单数据：只返回地址/账号与是否已配置密钥，绝不下发密码或 API Key。"""
+    env = load_env(ENV_FILE)
+    jf_pw = (env.get('JELLYFIN_PASSWORD') or '').strip()
+    jf_key = (env.get('JELLYFIN_API_KEY') or '').strip()
+    profiles = {
+        'jellyfin': {
+            'url': (env.get('JELLYFIN_BASE') or '').strip() or 'http://127.0.0.1:8096',
+            'username': (env.get('JELLYFIN_USERNAME') or '').strip(),
+            'hasPassword': bool(jf_pw),
+            'hasApiKey': bool(jf_key),
+        },
+        'ugreen': {
+            'url': (env.get('UGREEN_BASE') or '').strip(),
+            'username': (env.get('UGREEN_USER') or '').strip(),
+            'hasPassword': bool((env.get('UGREEN_PASS') or '').strip()),
+            'hasApiKey': False,
+        },
+    }
+    return {
+        'ok': True,
+        'mode': UPSTREAM_MODE,
+        'url': UPSTREAM,
+        'username': USER,
+        'hasPassword': bool(PASS),
+        'hasApiKey': bool(API_KEY) if IS_JELLYFIN else False,
+        'profiles': profiles,
+    }
+
+
+def _normalize_upstream_url(raw):
+    url = str(raw or '').strip().rstrip('/')
+    if not url:
+        raise ValueError('请填写服务器地址')
+    if len(url) > 500 or any(c in url for c in '\r\n'):
+        raise ValueError('服务器地址无效')
+    p = urllib.parse.urlparse(url)
+    if p.scheme not in ('http', 'https') or not p.netloc:
+        raise ValueError('服务器地址需以 http:// 或 https:// 开头')
+    return url
+
+
+def _probe_upstream(mode, url, username, password='', api_key=''):
+    """保存前校验：确认地址可达、账号密码或 API Key 可用；返回解析出的用户 id。"""
+    username = str(username or '').strip()
+    if not username:
+        raise ValueError('请填写账号')
+    if mode == 'jellyfin' and api_key:
+        auth = 'MediaBrowser Token="%s"' % api_key.replace('"', '')
+        req = urllib.request.Request(url + '/Users', headers={
+            'Authorization': auth,
+            'X-Emby-Token': api_key,
+            'X-Emby-Authorization': ('MediaBrowser Client="UgreenWebPlayer", Device="Config", '
+                                     'DeviceId="ugreen-server", Version="1.0.0"'),
+        })
+        try:
+            with urllib.request.urlopen(req, context=SSL_CTX, timeout=8) as r:
+                users = json.loads(r.read().decode('utf-8', 'ignore'))
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                raise ValueError('API Key 无效或无权限（需管理员 API Key）')
+            raise ValueError('服务器返回 HTTP %s' % e.code)
+        except Exception as e:
+            raise ValueError('无法连接服务器：%s' % str(e)[:120])
+        for u in users if isinstance(users, list) else []:
+            if str(u.get('Name') or '').lower() == username.lower():
+                return {'userId': str(u.get('Id') or '')}
+        raise ValueError('API Key 可用，但服务器未找到账号「%s」' % username)
+    if not password:
+        raise ValueError('请填写密码')
+    body = json.dumps({'Username': username, 'Pw': password, 'Password': password}).encode('utf-8')
+    hdr = {'Content-Type': 'application/json'}
+    if mode == 'jellyfin':
+        hdr['Authorization'] = ('MediaBrowser Client="UgreenWebPlayer", Device="Config", '
+                                'DeviceId="ugreen-server", Version="1.0.0"')
+        hdr['X-Emby-Authorization'] = hdr['Authorization']
+    req = urllib.request.Request(url + '/Users/AuthenticateByName', data=body, headers=hdr, method='POST')
+    try:
+        with urllib.request.urlopen(req, context=SSL_CTX, timeout=8) as r:
+            obj = json.loads(r.read().decode('utf-8', 'ignore'))
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise ValueError('账号或密码错误')
+        raise ValueError('服务器返回 HTTP %s' % e.code)
+    except Exception as e:
+        raise ValueError('无法连接服务器：%s' % str(e)[:120])
+    tok = str(obj.get('AccessToken') or '')
+    uid = str((obj.get('User') or {}).get('Id') or '')
+    if not tok or not uid:
+        raise ValueError('服务器响应缺少 AccessToken / UserId')
+    return {'userId': uid}
+
+
+def update_env_file(path, updates):
+    """按行更新 .env 中的指定键（保留注释与其它配置），原子替换并保留 600 权限。"""
+    try:
+        with open(path, encoding='utf-8') as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    if os.path.exists(path):
+        try:
+            backup = path + '.bak-before-ui'
+            with open(path, 'rb') as src:
+                old = src.read()
+            fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'wb') as dst:
+                dst.write(old)
+        except Exception:
+            pass
+    out, seen = [], set()
+    for line in lines:
+        s = line.strip()
+        if s and not s.startswith('#') and '=' in s:
+            k = s.split('=', 1)[0].strip()
+            if k in updates:
+                if k in seen:
+                    continue
+                seen.add(k)
+                out.append('%s=%s' % (k, updates[k]))
+                continue
+        out.append(line)
+    for k, v in updates.items():
+        if k not in seen:
+            out.append('%s=%s' % (k, v))
+    content = '\n'.join(out) + '\n'
+    tmp = '%s.tmp.%d' % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(content)
+        try:
+            os.chmod(tmp, 0o600)
+        except Exception:
+            pass
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except Exception:
+            pass
+    try:
+        os.chmod(path, 0o600)
+    except Exception:
+        pass
+
+
+def schedule_self_restart(delay=0.6):
+    """保存配置后原地重启当前进程，让新 .env 生效（容器内 PID 不变）。"""
+    if os.environ.get('HCG_NO_RESTART') == '1':
+        return
+
+    def _restart():
+        try:
+            os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])
+        except Exception as e:
+            sys.stderr.write('self-restart failed: %s\n' % e)
+            os._exit(1)
+
+    t = threading.Timer(delay, _restart)
+    t.daemon = True
+    t.start()
 
 
 def upstream_request(path, method='GET', headers=None, data=None, retry=True,
@@ -2514,6 +2693,77 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _save_upstream(self, data):
+        """页面保存上游配置：校验连通性 → 更新 .env → 当前进程自重启生效。"""
+        if (self.headers.get('Sec-Fetch-Site') or '').strip().lower() == 'cross-site':
+            self._json({'ok': False, 'error': '仅允许同源页面修改服务器配置'}, 403)
+            return
+        if auth_enabled() and not self._cookie_auth():
+            self._json({'ok': False, 'error': '请先登录后再修改服务器配置'}, 403)
+            return
+        try:
+            req = json.loads((data or b'{}').decode('utf-8'))
+            if not isinstance(req, dict):
+                raise ValueError('请求格式无效')
+            mode = str(req.get('mode') or '').strip().lower()
+            if mode not in ('jellyfin', 'ugreen'):
+                raise ValueError('服务器类型无效')
+            url = _normalize_upstream_url(req.get('url'))
+            if any(c.isspace() for c in url):
+                raise ValueError('服务器地址不能包含空白字符')
+            username = str(req.get('username') or '').strip()
+            password = str(req.get('password') or '')
+            api_key = str(req.get('apiKey') or '').strip() if mode == 'jellyfin' else ''
+            if not username:
+                raise ValueError('请填写账号')
+            if any(c in username or c in password or c in api_key for c in '\r\n'):
+                raise ValueError('账号或密码不能包含换行')
+            env = load_env(ENV_FILE)
+            if mode == 'jellyfin':
+                old_key = (env.get('JELLYFIN_API_KEY') or '').strip()
+                old_pw = (env.get('JELLYFIN_PASSWORD') or '').strip()
+                if api_key:
+                    use_key, use_pw = api_key, ''
+                elif password:
+                    use_key, use_pw = '', password
+                elif old_key:
+                    use_key, use_pw = old_key, ''
+                elif old_pw:
+                    use_key, use_pw = '', old_pw
+                else:
+                    raise ValueError('请填写密码或 API Key')
+                probe = _probe_upstream('jellyfin', url, username, password=use_pw, api_key=use_key)
+                updates = {
+                    'UPSTREAM_MODE': 'jellyfin',
+                    'JELLYFIN_BASE': url,
+                    'JELLYFIN_USERNAME': username,
+                    'JELLYFIN_API_KEY': use_key,
+                    'JELLYFIN_PASSWORD': use_pw,
+                    'JELLYFIN_USER_ID': probe.get('userId', ''),
+                }
+            else:
+                use_pw = password or (env.get('UGREEN_PASS') or '').strip()
+                if not use_pw:
+                    raise ValueError('请填写密码')
+                _probe_upstream('ugreen', url, username, password=use_pw)
+                updates = {
+                    'UPSTREAM_MODE': 'ugreen',
+                    'UGREEN_BASE': url,
+                    'UGREEN_USER': username,
+                    'UGREEN_PASS': use_pw,
+                }
+            update_env_file(ENV_FILE, updates)
+            self._json({'ok': True, 'saved': True, 'restarting': True,
+                        'mode': mode, 'url': url, 'username': username})
+            access_log(self._cli_ip(), 'POST', '/api/upstream', 200,
+                       'mode=%s url=%s user=%s' % (mode, url, username))
+            schedule_self_restart()
+        except ValueError as e:
+            self._json({'ok': False, 'error': str(e)}, 400)
+        except Exception as e:
+            sys.stderr.write('save upstream failed: %s\n' % e)
+            self._json({'ok': False, 'error': '保存失败：%s' % str(e)[:160]}, 500)
+
     def _cast_link(self, req):
         """生成可交给外部 DLNA App / 酒店电视的公网播放链接（带签名，默认 2h 有效）。"""
         item = str((req or {}).get('itemId') or '').strip()
@@ -2596,6 +2846,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == '/api/config':
             self._json({'ok': True, 'serverName': SERVER_NAME, 'userId': USER_ID,
                         'username': USER})
+            return
+        if path == '/api/upstream':
+            self._json(upstream_config_payload())
             return
         if path == '/api/cast/state':
             with _WEB_CAST_LOCK:
@@ -2734,6 +2987,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 req = {}
             self._cast_link(req)
+            return
+        if path == '/api/upstream':
+            self._save_upstream(data)
             return
         if path == '/api/play/progress':
             self._play_progress_post(data)
