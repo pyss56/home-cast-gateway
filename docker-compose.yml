@@ -1,5 +1,5 @@
 # 在部署目录放一个 .env（compose 变量，不入库）覆盖下列宿主机路径，例如：
-#   HCG_DATA_DIR=/path/to/web-player
+#   HCG_DATA_DIR=/path/to/home-cast-gateway/data
 #   HCG_PT_DIR=/mnt/media/pt
 #   HCG_VIDEO_DIR=/mnt/media/video
 #   HCG_MUSIC_DIR=/mnt/media/music

@@ -4,9 +4,9 @@
 
 > 项目原名 `ugreen-web-player`，2026-12-28 更名为 `home-cast-gateway` 以匹配实际职责。**不是另一套媒体服务器**：媒体库、元数据、搜索选片来自上游 Jellyfin（或绿联）；本项目只补播放服务器不做的投屏控制层。
 >
-> 更名只涉及项目名与仓库目录；线上部署路径 `/path/to/web-player/`、systemd 服务名 `ugreen-web`、Cookie 名 `ugw_auth`、`UPSTREAM_MODE=ugreen` 等部署/协议标识保持兼容未改。
+> 更名只涉及项目名与仓库目录；Cookie 名 `ugw_auth`、`UPSTREAM_MODE=ugreen` 等协议标识保持兼容未改。
 
-- 线上部署：NAS（内网地址见部署侧 `.env`，仓库不记录）→ `/path/to/web-player/`（`media_server.py` + `index.html`），systemd 服务 `ugreen-web`，端口 `18098`。
+- 线上部署：NAS（内网地址见部署侧 `.env`，仓库不记录）→ Docker Compose 容器 `home-cast-gateway`，宿主机构建目录 `/path/to/home-cast-gateway/`、数据目录 `/path/to/home-cast-gateway/data/`（挂载为容器 `/data`），端口 `18098`。历史 systemd 方式已移除。
 - **上游底座（2026-12-28 起）**：`UPSTREAM_MODE=jellyfin` 指向本机 Jellyfin `http://127.0.0.1:8096`（单账号，静态 API Key 只存 NAS `.env`）；绿联 Emby 兼容层 `UPSTREAM_MODE=ugreen` 保留为可回退配置，两种上游共用同一套独立鉴权与本地进度。
 - **鉴权与进度（2026-12-28 起）**：18098 自己实现访问口令与程序密钥（与绿联/Jellyfin 账号体系完全解耦）；播放进度只记在本项目 `.play_progress.json`，**不回写播放服务器**。
 
@@ -42,19 +42,19 @@
 
 | 位置 | media_server.py | index.html |
 |---|---|---|
-| 线上 NAS（Docker 容器 `home-cast-gateway`） | `df82a9982065d1ce68982e2cd37227e3`（已上线） | `edb70588ae4e5fffdd5626a3333e9c63`（已上线） |
-| `src/` 工作副本 | `df82a9982065d1ce68982e2cd37227e3`（与线上一致） | `edb70588ae4e5fffdd5626a3333e9c63`（与线上一致） |
+| 线上 NAS（Docker 容器 `home-cast-gateway`） | `df82a9982065d1ce68982e2cd37227e3`（已上线） | `564817db6793737584f2d108240c1bae`（已上线） |
+| `src/` 工作副本 | `df82a9982065d1ce68982e2cd37227e3`（与线上一致） | `564817db6793737584f2d108240c1bae`（与线上一致） |
 | `snapshots/` | `_live_media_server.py`（切 Jellyfin 前的线上备份）、`_media_server_current.py` | `_live_index.html`、`_index_current.html` |
 
 ## 部署
 
-当前生产运行在 **Docker Compose** 中（`home-cast-gateway:local`），systemd 单元已 `disable` 并保留作回退。镜像为两阶段构建：
+当前生产仅通过 **Docker Compose** 运行（本地构建或 GHCR 镜像），不再使用 systemd 单元。镜像为两阶段构建：
 - 构建阶段从本机已有的 `jellyfin/jellyfin:12.4` 复制 `/usr/lib/jellyfin-ffmpeg`（ffmpeg 8.1.3-Jellyfin，自带 iHD QSV 驱动与 libvpl）；
 - 运行阶段用 `debian:trixie-slim` + `python3` + CJK 字体（`fonts-noto-cjk`）+ ffmpeg 运行库，并把 `ffmpeg`/`ffprobe` 链接到 `/usr/bin`，兼容 `.env` 里已有的 `FFMPEG=/usr/bin/ffmpeg`。
 
-配置与运行状态通过 `/data` 卷持久化（`ENV_FILE=/data/.env`、`STATE_DIR=/data`）：`.env`、`.play_progress.json`、`.voice_bindings.json`、`.subcache/`、`access.log` 仍在宿主机 `/path/to/web-player/`。代码与字体在镜像内，媒体目录按 `.env` 的映射路径只读挂载；`network_mode: host` 保持访问 `127.0.0.1:8096` 上游、DLNA SSDP 多播和局域网 IP 探测。
+配置与运行状态通过 `/data` 卷持久化（`ENV_FILE=/data/.env`、`STATE_DIR=/data`）：`.env`、`.play_progress.json`、`.voice_bindings.json`、`.subcache/`、`access.log` 存于宿主机数据目录 `/path/to/home-cast-gateway/data/`（compose 的 `HCG_DATA_DIR`）。代码与字体在镜像内，媒体目录按 `.env` 的映射路径只读挂载；`network_mode: host` 保持访问 `127.0.0.1:8096` 上游、DLNA SSDP 多播和局域网 IP 探测。
 
-**方式 A：Docker Compose（当前生产）**
+**部署步骤（Docker Compose）**
 
 前置条件：Docker / Compose；`/dev/dri/renderD128` 可透传；上游 Jellyfin 容器监听 `127.0.0.1:8096`；媒体目录已挂载。首次构建需要能拉取 `jellyfin/jellyfin:12.4` 与 `debian:trixie-slim` 基础镜像并访问 Debian 软件源。
 
@@ -62,55 +62,28 @@
 # 1) 把构建上下文放到 NAS（示例目录 /path/to/home-cast-gateway/）
 #    需要：Dockerfile、docker-compose.yml、.dockerignore、src/media_server.py、src/index.html
 # 2) 在构建目录写 compose 变量文件 .env（不入库），把宿主机路径映射到容器：
-#    HCG_DATA_DIR=/path/to/web-player
+#    HCG_DATA_DIR=/path/to/home-cast-gateway/data   # 应用配置与状态（容器 /data）
 #    HCG_PT_DIR=/mnt/media/pt        # -> 容器 /media/pt
 #    HCG_VIDEO_DIR=/mnt/media/video  # -> 容器 /media/video
 #    HCG_MUSIC_DIR=/mnt/media/music  # -> 容器 /media/music
 #    HCG_STUDY_DIR=/mnt/media/study  # -> 容器 /media/study
 # 3) 构建镜像
 cd /path/to/home-cast-gateway && docker compose build
-# 4) 在 /path/to/web-player/.env 写好应用配置（chmod 600，示例见下；含 JELLYFIN_PATH_MAP）
-# 5) 若旧 systemd 还在跑，先停用并禁用，避免抢占 18098
-systemctl disable --now ugreen-web
-# 6) 启动容器（healthcheck 约 10–30 秒后变 healthy）
+# 4) 在数据目录 data/.env 写好应用配置（chmod 600，示例见下；含 JELLYFIN_PATH_MAP）
+# 5) 启动容器（healthcheck 约 10–30 秒后变 healthy）
 docker compose up -d
-# 7) 验证
+# 6) 验证
 docker compose ps
 curl -s http://127.0.0.1:18098/health
 docker compose exec home-cast-gateway vainfo | head -n 12   # 应显示 iHD 驱动
 ```
 
-- **升级发布**：更新构建目录里的 `src/media_server.py` / `src/index.html`，执行 `docker compose build && docker compose up -d`（配置和状态在 `/data` 卷中不受影响）。
-- **回退 systemd**：`docker compose down`，再 `systemctl enable --now ugreen-web`。宿主机目录内也保留同版本代码副本；systemd 与容器交替运行时端口 18098 只能由一方占用。
+- **升级发布**：更新构建目录里的 `src/media_server.py` / `src/index.html`，执行 `docker compose build && docker compose up -d`（配置和状态在 `/data` 卷中不受影响）；或推送后拉取 GHCR 镜像并 `docker compose up -d`。
+- **回退**：切回上一版镜像/代码后执行 `docker compose up -d --force-recreate`；数据与配置在 `/data` 卷中不受影响。若 18098 被遗留进程占用，先停掉该进程（例如历史 systemd 残留）。
 - **路径覆盖**：compose 支持 `HCG_DATA_DIR`、`HCG_PT_DIR`、`HCG_VIDEO_DIR`、`HCG_MUSIC_DIR`、`HCG_STUDY_DIR` 环境变量覆盖宿主机挂载路径（写在构建目录 `.env`），默认值见 `docker-compose.yml`；容器内挂载点固定为 `/media/{pt,video,music,study}`，与应用配置的 `JELLYFIN_PATH_MAP` 对应。
 - **字体与字幕**：镜像内置 `fonts-noto-cjk`，`fc-match :lang=zh-cn` 应为 Noto Sans CJK SC；如替换字体，重建镜像即可。
 
-**方式 B：systemd（保留的回退方案）**
-
-前置条件同 Docker 方式，但宿主机需自带 Python 3.11+ 与 QSV 版 `ffmpeg` / `ffprobe`（当前 NAS 上为 `ffmpeg 7.1.1-Jellyfin`）。后端是单进程 `http.server`，不依赖 nginx / gunicorn / 数据库。
-
-1. 代码文件位于 `/path/to/web-player/{media_server.py,index.html}`，与 `.env` 同目录。
-2. 建 systemd 单元 `/etc/systemd/system/ugreen-web.service`（服务名沿用历史标识）：
-   ```ini
-   [Unit]
-   Description=Home Cast Gateway (env-driven, 18098)
-   After=network-online.target
-
-   [Service]
-   Type=simple
-   WorkingDirectory=/path/to/web-player
-   ExecStart=/usr/bin/python3 /path/to/web-player/media_server.py
-   Restart=always
-   RestartSec=2
-   User=root
-
-   [Install]
-   WantedBy=multi-user.target
-   ```
-3. `systemctl daemon-reload && systemctl enable --now ugreen-web`，验证 `curl -s http://<NAS_IP>:18098/health`。
-4. 升级：备份后上传 `src/` 两个文件到 `/path/to/web-player/`，`systemctl restart ugreen-web` 并核验 `curl -s http://<NAS_IP>:18098/health`、`curl -s http://<NAS_IP>:18098/api/auth`。
-
-**配置示例**（Docker 与 systemd 共用 `/path/to/web-player/.env`，`chmod 600`，尖括号为占位符）：
+**配置示例**（数据目录 `data/.env`，`chmod 600`，尖括号为占位符）：
 
 ```env
 UPSTREAM_MODE=jellyfin
@@ -134,7 +107,7 @@ UPSTREAM_PROGRESS_REPORT=0
 绿联回退：`UPSTREAM_MODE=ugreen` + `UGREEN_BASE` / `UGREEN_USER` / `UGREEN_PASS`。
 语音桥对接（可选）：在 HA 配置根 `xiaomi_voice_bridge_site.json` 写入 `{"tv_cast_base": "http://<NAS_IP>:18098", "tv_cast_api_key": "<VOICE_API_KEY>"}`，重启 HA。
 
-配置只在 NAS 的 `/path/to/web-player/.env`（`chmod 600`）：
+配置只在 NAS 的数据目录 `/path/to/home-cast-gateway/data/.env`（`chmod 600`）：
 - **本项目独立鉴权**：`WEB_PASSWORD`（访问口令，空 = 不启用，仅内网测试；设置后全路由门禁 + HttpOnly Cookie + 流签名）、`VOICE_API_KEY`（语音桥/HA 程序调用 `/api/voice/cast`、`/api/dlna/control` 的 `X-API-Key`）、`PUBLIC_STREAM_BASE`（可选，公网流地址前缀）、`PUBLIC_HOSTS`（可选，额外公网主机名）、`STREAM_SIGN_TTL`（默认 12h，媒体流/电视投屏链接）、`CAST_LINK_SIGN_TTL`（默认 2h，公网分享链接，自动收敛不超过 `STREAM_SIGN_TTL`）、`AUTH_SECRET`（可选，留空由口令派生）
 - **上游 Jellyfin**：`UPSTREAM_MODE=jellyfin`、`JELLYFIN_BASE`、`JELLYFIN_API_KEY`、`JELLYFIN_USER_ID`、`JELLYFIN_USERNAME`、`JELLYFIN_PATH_MAP`（媒体路径映射，见下）
 - **上游绿联回退**：`UPSTREAM_MODE=ugreen`、`UGREEN_BASE`、`UGREEN_USER`、`UGREEN_PASS`
@@ -191,7 +164,7 @@ Jellyfin 容器内媒体路径到运行环境可读路径的映射由部署侧 `
 ## 隐私与配置约定
 
 - **仓库只放代码、测试与文档**：不含真实内网地址、DDNS 域名、媒体库账号/口令、API Key、Token、设备 ID 或私有配置文件；示例统一用 `<NAS_IP>`、`<媒体库账号>`、`<媒体库口令>`、`<用户A>` 等占位符，测试夹具使用回环地址 `127.0.0.1` 与 RFC 5737 文档保留地址 `192.0.2.x`。
-- **配置只在部署侧**：媒体服务的账号/口令/密钥存于 NAS `/path/to/web-player/.env`（`chmod 600`），语音桥站点配置存于 HA 配置根 `xiaomi_voice_bridge_site.json`。这些路径及 `snapshots/`、`.voice_bindings.json`、`.play_progress.json`、`*.bak*` 均已加入 `.gitignore`，不入库、不推送。
+- **配置只在部署侧**：媒体服务的账号/口令/密钥存于 NAS `/path/to/home-cast-gateway/data/.env`（`chmod 600`），语音桥站点配置存于 HA 配置根 `xiaomi_voice_bridge_site.json`。这些路径及 `snapshots/`、`.voice_bindings.json`、`.play_progress.json`、`*.bak*` 均已加入 `.gitignore`，不入库、不推送。
 - **后端无默认凭据**：`UGREEN_USER`、`UGREEN_PASS`、`UGREEN_HTTPS_HOSTS` 默认均为空，缺少配置时明确失败，不回退到任何真实账号或域名；`DLNA_STREAM_HOST` 未设时按默认路由自动探测本机 LAN IP，不硬编码站点网段。
 - **同步与推送边界**：从线上回写只同步代码与服务声明，不反向同步线上配置、快照或运行产物；提交与推送前先自检内网 IP、域名、账号、口令、Key，确认无真实部署信息。
 

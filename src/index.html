@@ -431,7 +431,7 @@ button.ctrl{display:inline-flex;align-items:center;justify-content:center;gap:5p
     <div class="field" style="margin-bottom:10px">
       <label>后端连接状态</label>
       <div id="cfgStatus" style="background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:11px 13px;font-size:12px;color:var(--muted);line-height:1.8"></div>
-      <div class="hint">账号与 9443 地址只在 NAS 的 <code>.env</code> 中维护；修改后重启 <code>ugreen-web</code> 服务即可生效，无需在浏览器重新配置。</div>
+      <div class="hint">账号与 9443 地址只在 NAS 的 <code>.env</code> 中维护；修改后重启 <code>home-cast-gateway</code> 容器即可生效，无需在浏览器重新配置。</div>
     </div>
     <div class="field" style="margin-bottom:10px">
       <label>界面主题</label>
@@ -1072,7 +1072,7 @@ async function loadHome(){
     currentItems=[...latest,...Object.values(demoIndex)];
     renderHome({views:demoData.views,byView:demoData.byView,latest,resume});return;
   }
-  if(!cfg.token){$('#content').innerHTML=emptyHtml('尚未连接后端服务','请确认 NAS 上的 ugreen-web 服务运行后刷新页面，或点击右上角「设置」查看状态。');return;}
+  if(!cfg.token){$('#content').innerHTML=emptyHtml('尚未连接后端服务','请确认 NAS 上的 home-cast-gateway 容器运行后刷新页面，或点击右上角「设置」查看状态。');return;}
   $('#content').innerHTML='<div style="padding:60px;text-align:center;color:var(--muted)"><div class="spinner"></div><div style="margin-top:14px">正在读取媒体库…</div></div>';
   try{
     const u=cfg.userId;
@@ -1550,7 +1550,7 @@ async function openPlayerEntry(it){
   v.pause();
   if(cfg.demo){
     $('#playerLoading').style.display='none';
-    showPlayerMsg('演示模式无法播放真实视频','当前展示的是示例条目。请确认后端 ugreen-web 服务运行后刷新页面，即可加载真实片源。');
+    showPlayerMsg('演示模式无法播放真实视频','当前展示的是示例条目。请确认后端 home-cast-gateway 容器运行后刷新页面，即可加载真实片源。');
     return;
   }
   try{
@@ -1983,7 +1983,7 @@ function setupPlayerEvents(){
     if(v.src||playerState.hlsUrl){
       const isTc=playerState.mode==='transcode';
       showPlayerMsg(isTc?'转码流加载失败':'浏览器无法直接解码该视频',
-        isTc?'N100 转码服务可能未运行或首帧超时：可在 NAS 执行 systemctl status ugreen-web 确认，或把模式下拉切到「转码·720p / 480p」/ 点外链图标用外部播放器打开。'
+        isTc?'N100 转码服务可能未运行或首帧超时：可在 NAS 执行 docker logs home-cast-gateway 确认，或把模式下拉切到「转码·720p / 480p」/ 点外链图标用外部播放器打开。'
             :'当前为原画直连，片源音轨/视频浏览器不支持。把模式下拉选「原画+AAC」仅转音轨（画面无损），或选「转码·1080p/720p/480p」走 NAS N100 硬件转码，或点外链图标唤起 VLC / PotPlayer。');
     }
   });
@@ -2072,7 +2072,7 @@ function openCfg(){
 }
 async function testAndConnect(){
   const ok=await bootstrap();
-  if(!ok){toast('后端连接失败，请确认 ugreen-web 服务运行');openDiag();runDiag();return false;}
+  if(!ok){toast('后端连接失败，请确认 home-cast-gateway 容器运行');openDiag();runDiag();return false;}
   toast('已连接：'+(cfg.serverName||'绿联 NAS'));
   closeModal('cfgOverlay');await loadHome();return true;
 }
@@ -2095,9 +2095,9 @@ async function runDiag(){
   const base=apiBase();
   diagResults.push('<tr><td colspan="5" style="color:var(--accent)">探测基址：<code>'+esc(base)+'</code> · 模式：'+(cfg.demo?'演示':'实连')+'</td></tr>');
   renderDiag();
-  if(cfg.demo){diagResults.push(diagRow('模式检查','—','WARN',0,'当前为演示模式，请确认后端 ugreen-web 服务运行并刷新页面'));renderDiag();return;}
+  if(cfg.demo){diagResults.push(diagRow('模式检查','—','WARN',0,'当前为演示模式，请确认后端 home-cast-gateway 容器运行并刷新页面'));renderDiag();return;}
   if(!cfg.token||!cfg.userId){
-    diagResults.push(diagRow('认证状态','GET /api/config','FAIL',0,'后端未返回 userId，请检查 .env 与 ugreen-web 服务'));renderDiag();return;
+    diagResults.push(diagRow('认证状态','GET /api/config','FAIL',0,'后端未返回 userId，请检查 .env 与 home-cast-gateway 容器'));renderDiag();return;
   }
   const infoRow=await timed('① 服务信息','GET '+base+'/System/Info',async()=>{
     const r=await api('/System/Info',{withUser:false});return '名称：'+(r.ServerName||'?')+' · 版本：'+(r.Version||'?')+' · '+r.ProductName;
@@ -2105,7 +2105,7 @@ async function runDiag(){
   diagResults.push(infoRow);
   if(infoRow.includes('Failed to fetch')||infoRow.includes('NetworkError')){
     diagResults.push(diagRow('入口诊断','—','WARN',0,
-      '浏览器无法访问后端 '+base+'。请确认 ugreen-web 服务在独立端口运行，且 .env 中 UGREEN_BASE 可达。'));
+      '浏览器无法访问后端 '+base+'。请确认 home-cast-gateway 容器在独立端口运行，且 .env 中上游配置可达。'));
   }
   renderDiag();
   diagResults.push(diagRow('② 后端鉴权','.env 自动注入','OK',0,'账号密码仅存 NAS .env，后端登录并注入 token；UserId='+cfg.userId));renderDiag();
@@ -2144,7 +2144,7 @@ const NGINX_CONF=`# 实测生效链路（2026-12-25 env 独立端口架构）
 #   UGREEN_PASS=<媒体库口令>
 #   HOST=0.0.0.0
 #   PORT=18098
-# systemd:         systemctl status ugreen-web
+# docker:          docker logs home-cast-gateway
 # nginx 复杂反代与 18096/18097/18443 已全部停用，现网仅 18098 单入口
 
 # 后端提供的端点（浏览器全程不持有 token）：
