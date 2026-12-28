@@ -107,11 +107,17 @@ parse_cases = [
     ("用电视看现在就出发", {"action": "play", "query": "现在就出发", "transcode": True}),
     ("用电视看现在就出发 原画", {"action": "play", "query": "现在就出发", "transcode": False}),
     # 显式影视类型口令（不带“电视/投屏”也要走投屏，不能掉进点歌）
-    ("播放电影欢迎来龙餐馆", {"action": "play", "query": "欢迎来龙餐馆", "transcode": True}),
-    ("我想看电影《欢迎来龙餐馆》", {"action": "play", "query": "欢迎来龙餐馆", "transcode": True}),
-    ("播放电影 欢迎来龙餐馆 原画", {"action": "play", "query": "欢迎来龙餐馆", "transcode": False}),
-    ("用电视看电影欢迎来龙餐馆", {"action": "play", "query": "欢迎来龙餐馆", "transcode": True}),
-    ("播放电视剧庆余年", {"action": "play", "query": "庆余年", "transcode": True}),
+    ("播放电影欢迎来龙餐馆", {"action": "play", "query": "欢迎来龙餐馆", "transcode": True, "kind": "movie"}),
+    ("我想看电影《欢迎来龙餐馆》", {"action": "play", "query": "欢迎来龙餐馆", "transcode": True, "kind": "movie"}),
+    ("播放电影 欢迎来龙餐馆 原画", {"action": "play", "query": "欢迎来龙餐馆", "transcode": False, "kind": "movie"}),
+    ("用电视看电影欢迎来龙餐馆", {"action": "play", "query": "欢迎来龙餐馆", "transcode": True, "kind": "movie"}),
+    ("播放电视剧庆余年", {"action": "play", "query": "庆余年", "transcode": True, "kind": "series"}),
+    ("用电视看电视剧庆余年", {"action": "play", "query": "庆余年", "transcode": True, "kind": "series"}),
+    ("播放综艺天赐的声音", {"action": "play", "query": "天赐的声音", "transcode": True, "kind": "variety"}),
+    ("播放脱口秀和Ta的朋友们", {"action": "play", "query": "脱口秀和Ta的朋友们", "transcode": True, "kind": "variety"}),
+    ("用电视看综艺天赐的声音", {"action": "play", "query": "天赐的声音", "transcode": True, "kind": "variety"}),
+    ("播放纪录片书简阅中国", {"action": "play", "query": "书简阅中国", "transcode": True, "kind": "documentary"}),
+    ("播放动漫罗小黑战记", {"action": "play", "query": "罗小黑战记", "transcode": True, "kind": "anime"}),
     ("播放电影", None),
     ("播放电影主题曲", None),
     ("电视暂停", {"action": "pause"}),
@@ -162,10 +168,17 @@ for idx, call in enumerate(session.calls):
           "url=%s keys=%s" % (call["url"], keys))
 check("原画口令 transcode=false", session.calls[1]["json"].get("transcode") is False)
 check("转码口令 transcode=true", session.calls[0]["json"].get("transcode") is True)
+# 类型提示 kind 随请求发送（旧后端会忽略该可选字段）
+session.queue = [(200, cast_reply)]
+_ = asyncio.run(tv.handle_command(hass, "播放电视剧庆余年", "speaker", cfg))
+check("kind=series 随请求发送", len(session.calls) == 5
+      and session.calls[4]["json"].get("kind") == "series")
+check("announce_text 生成确认播报",
+      tv.announce_text({"display": "《欢迎来龙餐馆》"}) == "好的，正在电视上播放《欢迎来龙餐馆》")
 check("控制动作 pause/stop", session.calls[2]["json"].get("action") == "pause"
       and session.calls[3]["json"].get("action") == "stop")
 
-check("事件数量", len(hass.bus.events) == 4, "got=%d" % len(hass.bus.events))
+check("事件数量", len(hass.bus.events) == 5, "got=%d" % len(hass.bus.events))
 check("事件名", all(n == CONTRACT["haEvent"]["name"] for n, _ in hass.bus.events))
 check("事件字段", all(event_fields <= set(p.keys()) for _, p in hass.bus.events))
 check("事件 ok=true 且消费响应", all(p["ok"] is True and p["response"]["ok"] is True

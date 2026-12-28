@@ -31,7 +31,8 @@
         "query": "string，必填，剥离电视引导词后的片名/剧集名",
         "transcode": "boolean，默认 true；口令含「原画/直推」时为 false",
         "device": "string，可选，设备名子串",
-        "speaker": "string，可选，说话音箱/房间名，用于账号与续播绑定"
+        "speaker": "string，可选，说话音箱/房间名，用于账号与续播绑定",
+        "kind": "string，可选：movie | series | variety | documentary | anime；口令带影视类型词时用于同名条目偏好"
       },
       "successResponse": {
         "ok": true,
@@ -93,7 +94,7 @@
   "clientContract": {
     "module": "custom_components/xiaomi_voice_bridge/tv_player.py",
     "parseCommand": {
-      "play": "{action: 'play', query: string, transcode: boolean}",
+      "play": "{action: 'play', query: string, transcode: boolean, kind?: 'movie' | 'series' | 'variety' | 'documentary' | 'anime'}",
       "control": "{action: 'pause' | 'resume' | 'stop'}",
       "noMatch": "null（不接管，交回点歌/家电/小爱原生）"
     },

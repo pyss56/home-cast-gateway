@@ -25,7 +25,7 @@
 import http.server, socketserver, subprocess, re, sys, time, os, json, ssl
 import urllib.request, urllib.parse, urllib.error
 import socket, xml.etree.ElementTree as ET, threading
-import hashlib, hmac, base64
+import hashlib, hmac, base64, difflib
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -1475,17 +1475,149 @@ def _item_progress_view(item, hist_rows, local_map, use_legacy_ud=False):
     return {'pos': max(0.0, pos), 'watched': bool(watched), 'ts': ts, 'source': source, 'has': has}
 
 
+_SNE_NAME_RE = re.compile(r'[Ss]\s*(\d{1,2})\s*[Ee]\s*(\d{1,3})')
+
+
+def _episode_numbers(ep):
+    """分集季/集号；Jellyfin 偶尔缺失 IndexNumber，回退从名称里的 SxxExx 提取。"""
+    ep = ep or {}
+    s_no = int(ep.get('ParentIndexNumber') or 0)
+    e_no = int(ep.get('IndexNumber') or 0)
+    if not s_no or not e_no:
+        m = _SNE_NAME_RE.search(' '.join(str(ep.get(k) or '') for k in ('Name', 'Path')))
+        if m:
+            s_no = s_no or int(m.group(1))
+            e_no = e_no or int(m.group(2))
+    return s_no, e_no
+
+
+def _clean_ep_display_name(name):
+    """把「剧名 - SxxExx - 第 N 集 -」这类机器名压成可读尾段。"""
+    s = str(name or '').strip()
+    if not _SNE_NAME_RE.search(s):
+        return s
+    parts = [p.strip(' -－—') for p in re.split(r'\s+-\s+', s) if p.strip(' -－—')]
+    tail = [p for p in parts if not _SNE_NAME_RE.search(p)]
+    if tail:
+        return tail[-1]
+    return ''
+
+
 def _episode_sort_key(ep):
-    return (int(ep.get('ParentIndexNumber') or 0),
-            int(ep.get('IndexNumber') or 0),
+    s_no, e_no = _episode_numbers(ep)
+    return (s_no, e_no,
             int(ep.get('_seriesOrder') or 0),
             str(ep.get('Name') or ''))
 
 
-def resolve_voice_query(raw, uid=None, speaker=''):
+_VOICE_KIND_ALIASES = {
+    'movie': 'movie', 'film': 'movie', '电影': 'movie', '影片': 'movie',
+    'series': 'series', 'tv': 'series', 'tvseries': 'series',
+    '电视剧': 'series', '剧集': 'series', '连续剧': 'series', '美剧': 'series',
+    'variety': 'variety', 'show': 'variety', '综艺': 'variety', '综艺节目': 'variety',
+    'documentary': 'documentary', 'doc': 'documentary', '纪录片': 'documentary',
+    'anime': 'anime', 'animation': 'anime', '动漫': 'anime', '动画': 'anime',
+}
+_VOICE_GENRE_HINTS = {
+    'variety': ('真人秀', '综艺', '脱口秀', '选秀', '喜剧竞演', 'reality', 'talk show', 'variety'),
+    'documentary': ('纪录', '纪录片', 'documentary'),
+    'anime': ('动画', '动漫', '动画片', 'animation', 'anime'),
+}
+
+
+def _norm_voice_kind(kind):
+    k = str(kind or '').strip().lower()
+    return _VOICE_KIND_ALIASES.get(k, '')
+
+
+def _item_genres(it):
+    return ','.join(str(g or '') for g in (it.get('Genres') or [])).lower()
+
+
+def _filter_items_for_kind(items, kind):
+    """按用户口头类型提示收窄候选；收窄后为空时保留原结果，避免误伤。"""
+    kind = _norm_voice_kind(kind)
+    if not kind or not items:
+        return items
+    if kind == 'movie':
+        pool = [it for it in items if str(it.get('Type') or '') == 'Movie']
+    elif kind in ('series', 'variety', 'anime'):
+        pool = [it for it in items if str(it.get('Type') or '') in ('Series', 'Episode')]
+        hints = _VOICE_GENRE_HINTS.get(kind)
+        if hints and pool:
+            genre_pool = [it for it in pool
+                          if any(h in _item_genres(it) for h in hints)]
+            if genre_pool:
+                pool = genre_pool
+    elif kind == 'documentary':
+        pool = [it for it in items if str(it.get('Type') or '') in ('Movie', 'Series', 'Episode')]
+        hints = _VOICE_GENRE_HINTS['documentary']
+        genre_pool = [it for it in pool if any(h in _item_genres(it) for h in hints)]
+        if genre_pool:
+            pool = genre_pool
+    else:
+        pool = items
+    return pool or items
+
+
+def _voice_search_params(term, limit=12):
+    return urllib.parse.urlencode({
+        'SearchTerm': term,
+        'Recursive': 'true',
+        'IncludeItemTypes': 'Movie,Series,Episode',
+        'Limit': str(limit),
+        'Fields': 'ProductionYear,UserData,RunTimeTicks,Genres',
+    })
+
+
+def _fuzzy_voice_search(clean, qkey):
+    """口令转写误差兜底：拆出局部片段再搜一次，按标题相似度筛候选。
+
+    例：口述/ASR 把《两京十五日》听成「两清十五日」，整词搜不到；用后三位
+    「十五日」作 SearchTerm 可召回条目，再按相似度 0.8 确认。
+    """
+    if len(qkey) < 3:
+        return []
+    s = re.sub(r'[\s《》「」“”"\'·・,，。.!！?？:：;；、]+', '', str(clean or ''))
+    probes = []
+    for cand in (s[:3], s[-3:], s[:4], s[-4:], s[1:], s[:-1]):
+        if len(cand) >= 2 and cand != s and cand not in probes:
+            probes.append(cand)
+    found = []
+    seen = set()
+    for probe in probes[:5]:
+        try:
+            d = upstream_json('/Users/%s/Items?%s' % (
+                urllib.parse.quote(str(USER_ID), safe=''),
+                _voice_search_params(probe)), timeout=8.0)
+        except Exception:
+            continue
+        for it in d.get('Items') or []:
+            typ = str(it.get('Type') or '')
+            if typ not in ('Movie', 'Series', 'Episode'):
+                continue
+            iid = str(it.get('Id') or '')
+            if not iid or iid in seen:
+                continue
+            nm = _title_key(it.get('SeriesName') if typ == 'Episode' else it.get('Name'))
+            if not nm:
+                continue
+            sim = difflib.SequenceMatcher(None, qkey, nm).ratio()
+            if sim < 0.62:
+                continue
+            seen.add(iid)
+            found.append((sim, it))
+        if found and max(x[0] for x in found) >= 0.75:
+            break
+    found.sort(key=lambda t: t[0], reverse=True)
+    return [it for _sim, it in found[:16]]
+
+
+def resolve_voice_query(raw, uid=None, speaker='', kind=''):
     """语音片名 → 可播放条目（按触发设备绑定的绿联账号播放记录续播；同名多季合并检索）。"""
     clean, season, episode = parse_media_query(raw)
     qkey = _title_key(clean)
+    kind = _norm_voice_kind(kind)
     if not qkey:
         raise VoiceCastError(400, '没听清要播放的片名', 'bad_query')
     global USER_ID
@@ -1508,55 +1640,67 @@ def resolve_voice_query(raw, uid=None, speaker=''):
         else:
             sys.stderr.write('voice cast: history unavailable uid=%s, continue without ugreen resume\n' % eff_uid)
     local_map = _local_progress_map(eff_uid)
-    params = urllib.parse.urlencode({
-        'SearchTerm': clean,
-        'Recursive': 'true',
-        'IncludeItemTypes': 'Movie,Series,Episode',
-        'Limit': '12',
-        'Fields': 'ProductionYear,UserData,RunTimeTicks',
-    })
     try:
         data = upstream_json('/Users/%s/Items?%s' % (
-            urllib.parse.quote(str(USER_ID), safe=''), params), timeout=12.0)
+            urllib.parse.quote(str(USER_ID), safe=''),
+            _voice_search_params(clean)), timeout=12.0)
     except Exception as e:
         raise VoiceCastError(502, '片库搜索失败：%s' % e, 'search_failed')
-    items = data.get('Items') or []
-    if season or episode:
-        # 指定了季/集：电影不可能满足，排除
-        items = [it for it in items if it.get('Type') in ('Series', 'Episode')]
-    ranked = []
-    for idx, it in enumerate(items):
-        typ = str(it.get('Type') or '')
-        if typ == 'Episode':
-            try:
-                if season and int(it.get('ParentIndexNumber') or 0) != season:
+    items = [it for it in (data.get('Items') or [])
+             if str(it.get('Type') or '') in ('Movie', 'Series', 'Episode')]
+    items = _filter_items_for_kind(items, kind)
+
+    def _rank(pool, fuzzy=False):
+        out = []
+        for idx, it in enumerate(pool):
+            typ = str(it.get('Type') or '')
+            if typ == 'Episode':
+                s_no, e_no = _episode_numbers(it)
+                if season and s_no != season:
                     continue
-                if episode and int(it.get('IndexNumber') or 0) != episode:
+                if episode and e_no != episode:
                     continue
-            except Exception:
-                pass
-            nm = _title_key(it.get('SeriesName') or it.get('Name'))
-        else:
-            nm = _title_key(it.get('Name'))
-        if not nm:
-            continue
-        if nm == qkey:
-            score = 100
-        elif nm.startswith(qkey) or qkey.startswith(nm):
-            score = 80
-        elif qkey in nm or nm in qkey:
-            score = 60
-        else:
-            score = 20
-        if typ == 'Movie':
-            score += 4
-        elif typ == 'Series':
-            score += 2
-        else:
-            score -= 5
-        if season or episode:
-            score += 6 if typ == 'Series' else 0
-        ranked.append((score, -idx, it))
+                nm = _title_key(it.get('SeriesName') or it.get('Name'))
+            else:
+                if (season or episode) and typ == 'Movie':
+                    continue
+                nm = _title_key(it.get('Name'))
+            if not nm:
+                continue
+            if fuzzy:
+                sim = difflib.SequenceMatcher(None, qkey, nm).ratio()
+                if sim < 0.62:
+                    continue
+                score = int(round(sim * 100))
+            elif nm == qkey:
+                score = 100
+            elif nm.startswith(qkey) or qkey.startswith(nm):
+                score = 80
+            elif qkey in nm or nm in qkey:
+                score = 60
+            else:
+                score = 20
+            if typ == 'Movie':
+                score += 4
+            elif typ == 'Series':
+                score += 2
+            else:
+                score -= 5
+            if season or episode:
+                score += 6 if typ == 'Series' else 0
+            out.append((score, -idx, it))
+        return out
+
+    ranked = _rank(items)
+    if not ranked or ranked[0][0] < 60:
+        alt = _fuzzy_voice_search(clean, qkey)
+        alt = _filter_items_for_kind(alt, kind)
+        alt_ranked = _rank(alt, fuzzy=True) if alt else []
+        if alt_ranked and (not ranked or alt_ranked[0][0] > ranked[0][0]):
+            sys.stderr.write('voice query fuzzy: %r -> %r (%d candidates)\n' % (
+                clean, alt_ranked[0][2].get('SeriesName') or alt_ranked[0][2].get('Name'),
+                len(alt_ranked)))
+            ranked = alt_ranked
     if not ranked:
         raise VoiceCastError(404, '片库中没找到「%s」' % clean, 'not_found')
     ranked.sort(key=lambda t: (t[0], t[1]), reverse=True)
@@ -1565,15 +1709,18 @@ def resolve_voice_query(raw, uid=None, speaker=''):
 
     if typ == 'Episode':
         ep_name = str(top.get('Name') or '').strip()
-        s_no = int(top.get('ParentIndexNumber') or 0)
-        e_no = int(top.get('IndexNumber') or 0)
+        s_no, e_no = _episode_numbers(top)
         series_name = str(top.get('SeriesName') or '').strip()
         pv = _item_progress_view(top, hist_rows, local_map, use_legacy_ud)
         start = int(pv['pos']) if pv['has'] and not pv['watched'] and pv['pos'] > 0 else 0
         label = series_name or ep_name
         if s_no and not _SEASON_Q_RE.search(series_name):
             label = '%s 第 %d 季' % (label, s_no)
-        display = '《%s》第 %d 集%s' % (label, e_no, ('「%s」' % ep_name) if ep_name else '')
+        ep_disp = _clean_ep_display_name(ep_name)
+        if e_no:
+            display = '《%s》第 %d 集%s' % (label, e_no, ('「%s」' % ep_disp) if ep_disp else '')
+        else:
+            display = '《%s》%s' % (label, ('「%s」' % ep_disp) if ep_disp else '')
         return _voice_result(top, typ, ep_name, series_name, s_no, e_no, ep_name, display,
                              uid=eff_uid, binding=bind, start_override=start,
                              start_source=(pv['source'] if start > 0 else ''))
@@ -1627,29 +1774,32 @@ def resolve_voice_query(raw, uid=None, speaker=''):
     if not all_eps:
         raise VoiceCastError(502 if last_err else 404,
                              ('读取《%s》分集失败：%s' % (series_name_top, last_err))
-                             if last_err else ('《%s》没有可播放的分集' % series_name_top),
+                             if last_err else ('《%s》没有可播放的分集（Jellyfin 未扫到文件或文件尚未下载完整）' % series_name_top),
                              'episodes_failed' if last_err else 'no_episodes')
     cand = all_eps
     if season:
-        cand = [e for e in all_eps if int(e.get('ParentIndexNumber') or 0) == season]
+        cand = [e for e in all_eps if _episode_numbers(e)[0] == season]
         if not cand:
             raise VoiceCastError(404, '《%s》没有第 %d 季' % (series_name_top, season), 'no_season')
     if episode:
-        cand = [e for e in cand if int(e.get('IndexNumber') or 0) == episode]
+        cand = [e for e in cand if _episode_numbers(e)[1] == episode]
         if not cand:
             raise VoiceCastError(404, '《%s》没有第 %d 集' % (series_name_top, episode), 'no_episode')
     cand.sort(key=_episode_sort_key)
     pv_map = {str(e.get('Id')): _item_progress_view(e, hist_rows, local_map, use_legacy_ud) for e in cand}
 
     def make_ep_result(ep, start, src):
-        s_no = int(ep.get('ParentIndexNumber') or 0)
-        e_no = int(ep.get('IndexNumber') or 0)
+        s_no, e_no = _episode_numbers(ep)
         ep_name = str(ep.get('Name') or '').strip()
         series_name = str(ep.get('SeriesName') or ep.get('_baseSeriesName') or series_name_top).strip()
         label = series_name
         if s_no and not _SEASON_Q_RE.search(series_name):
             label = '%s 第 %d 季' % (label, s_no)
-        display = '《%s》第 %d 集%s' % (label, e_no, ('「%s」' % ep_name) if ep_name else '')
+        ep_disp = _clean_ep_display_name(ep_name)
+        if e_no:
+            display = '《%s》第 %d 集%s' % (label, e_no, ('「%s」' % ep_disp) if ep_disp else '')
+        else:
+            display = '《%s》%s' % (label, ('「%s」' % ep_disp) if ep_disp else '')
         return _voice_result(ep, 'Episode', ep_name, series_name, s_no, e_no, ep_name, display,
                              uid=eff_uid, binding=bind, start_override=start, start_source=src)
 
@@ -1989,7 +2139,10 @@ def _episode_display(series_name, season, episode, ep_name, fallback=''):
     label = str(series_name or fallback or '').strip()
     if season and not _SEASON_Q_RE.search(label):
         label = ('%s 第 %d 季' % (label, season)).strip()
-    return '《%s》第 %d 集%s' % (label, episode, ('「%s」' % ep_name) if ep_name else '')
+    name_disp = _clean_ep_display_name(ep_name)
+    if episode:
+        return '《%s》第 %d 集%s' % (label, episode, ('「%s」' % name_disp) if name_disp else '')
+    return '《%s》%s' % (label, ('「%s」' % name_disp) if name_disp else '')
 
 
 def next_episode_after(item_id):
@@ -2079,8 +2232,7 @@ def next_episode_after(item_id):
     if idx < 0 or idx + 1 >= len(all_eps):
         return None
     nxt = all_eps[idx + 1]
-    s_no = int(nxt.get('ParentIndexNumber') or 0)
-    e_no = int(nxt.get('IndexNumber') or 0)
+    s_no, e_no = _episode_numbers(nxt)
     ep_name = str(nxt.get('Name') or '').strip()
     s_name = str(nxt.get('SeriesName') or display_series or '').strip()
     return {
@@ -3689,6 +3841,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _voice_cast(self, req):
         """语音投屏：片名→Emby 条目（含剧集选集/续播）→SSDP 找电视→同一 DLNA 播放链路。"""
         raw = str(req.get('query') or req.get('q') or '').strip()
+        kind = str(req.get('kind') or '').strip().lower()
         if not raw:
             self._json({'ok': False, 'error': '缺少片名 query', 'code': 'bad_request'}, 400)
             return
@@ -3699,7 +3852,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         want_dev = str(req.get('device') or '').strip()
         speaker = str(req.get('speaker') or '').strip()
         try:
-            res = resolve_voice_query(raw, speaker=speaker)
+            res = resolve_voice_query(raw, speaker=speaker, kind=kind)
             dev = pick_dlna_device(want_dev)
             base = DLNA_STREAM_BASE
             out = dlna_send_play(
@@ -3737,6 +3890,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 'options': opts,
                 'query': raw,
                 'parsedQuery': parse_media_query(raw)[0],
+                'kind': kind,
                 'itemId': res['itemId'],
                 'type': res['type'],
                 'title': res['title'],
@@ -3757,10 +3911,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 'subtitle': out['subtitle'],
             })
             access_log(self.client_address[0], 'POST', '/api/voice/cast', 200,
-                       'query=%s -> %s item=%s dev=%s %s uid=%s start=%s(%s)' % (
+                       'query=%s -> %s item=%s dev=%s %s uid=%s start=%s(%s)%s' % (
                            raw[:30], (res.get('display') or '')[:40], res['itemId'],
                            dev_info['name'], 'transcode' if transcode else 'direct',
-                           res.get('uid'), res.get('start'), res.get('startSource') or '-'))
+                           res.get('uid'), res.get('start'), res.get('startSource') or '-',
+                           (' kind=' + kind) if kind else ''))
         except VoiceCastError as e:
             self._json({'ok': False, 'error': str(e), 'code': e.code}, e.status)
             access_log(self.client_address[0], 'POST', '/api/voice/cast', e.status,

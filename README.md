@@ -168,7 +168,7 @@ Jellyfin 容器内媒体路径到运行环境可读路径的映射由部署侧 `
 
 ## 与语音桥的衔接契约
 
-`xiaomi_voice_bridge` 只做口令解析、HTTP 调用和 HA 事件，本服务负责搜索选片、DLNA 发现/控制、转码/字幕与进度。唯一衔接面是 `docs/api-contract.json`（v1.1：`/api/voice/cast`、`/api/dlna/control`、`xiaomi_voice_bridge_tv_result`、可选 `X-API-Key`；DLNA 控制不返回进度，进度由 NAS 流输出自记）。后端地址 `tv_cast_base` 与密钥 `tv_cast_api_key` 通过 HA 配置根私有文件 `xiaomi_voice_bridge_site.json` 注入，两边不共享代码或私有配置；上游从绿联换 Jellyfin 属本服务内部变更，契约不变则语音桥零改动。联合冒烟测试：`python3 tests/test_voice_bridge_contract.py`。
+`xiaomi_voice_bridge` 只做口令解析、HTTP 调用和 HA 事件，本服务负责搜索选片、DLNA 发现/控制、转码/字幕与进度。唯一衔接面是 `docs/api-contract.json`（v1.1：`/api/voice/cast`、`/api/dlna/control`、`xiaomi_voice_bridge_tv_result`、可选 `X-API-Key`；DLNA 控制不返回进度，进度由 NAS 流输出自记）。`/api/voice/cast` 支持可选 `kind`（movie/series/variety/documentary/anime）用于同名条目类型偏好；片名被听错（如「两清十五日」→《两京十五日》）时按局部片段回查 + 相似度兜底；剧集/综艺按季集解析，缺失 `IndexNumber` 的分集用名称 `SxxExx` 恢复。后端地址 `tv_cast_base` 与密钥 `tv_cast_api_key` 通过 HA 配置根私有文件 `xiaomi_voice_bridge_site.json` 注入，两边不共享代码或私有配置；上游从绿联换 Jellyfin 属本服务内部变更，契约不变则语音桥零改动。联合冒烟测试：`python3 tests/test_voice_bridge_contract.py`。
 
 ## 隐私与配置约定
 
