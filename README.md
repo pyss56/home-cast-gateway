@@ -57,7 +57,7 @@
 - 构建阶段从本机已有的 `jellyfin/jellyfin:12.4` 复制 `/usr/lib/jellyfin-ffmpeg`（ffmpeg 8.1.3-Jellyfin，自带 iHD QSV 驱动与 libvpl）；
 - 运行阶段用 `debian:trixie-slim` + `python3` + CJK 字体（`fonts-noto-cjk`）+ ffmpeg 运行库，并把 `ffmpeg`/`ffprobe` 链接到 `/usr/bin`，兼容 `.env` 里已有的 `FFMPEG=/usr/bin/ffmpeg`。
 
-配置与运行状态通过 `/data` 卷持久化（`ENV_FILE=/data/.env`、`STATE_DIR=/data`）：`.env`、`.play_progress.json`、`.last_cast.json`、`.voice_bindings.json`、`.subcache/`、`access.log` 存于宿主机数据目录 `/path/to/home-cast-gateway/data/`（compose 的 `HCG_DATA_DIR`）。代码与字体在镜像内，媒体目录按 `.env` 的映射路径只读挂载；`network_mode: host` 保持访问 `127.0.0.1:8096` 上游、DLNA SSDP 多播和局域网 IP 探测。
+配置与运行状态通过 `/data` 卷持久化（`ENV_FILE=/data/.env`、`STATE_DIR=/data`）：`.env`、`.play_progress.json`、`.last_cast.json`（按设备分档的投屏记录 + 音箱/房间映射）、`.voice_bindings.json`、`.subcache/`、`access.log` 存于宿主机数据目录 `/path/to/home-cast-gateway/data/`（compose 的 `HCG_DATA_DIR`）。代码与字体在镜像内，媒体目录按 `.env` 的映射路径只读挂载；`network_mode: host` 保持访问 `127.0.0.1:8096` 上游、DLNA SSDP 多播和局域网 IP 探测。
 
 **部署步骤（Docker Compose）**
 
@@ -163,13 +163,13 @@ Jellyfin 容器内媒体路径到运行环境可读路径的映射由部署侧 `
 - 后端（在 NAS 独立端口 18099 + 假 SOAP，不碰线上 18098）：把 `src/media_server.py` 与测试文件传到 `/tmp/<name>/`，并放一份 `.env` 把 `HOST=127.0.0.1`、`PORT=18099`，再在 NAS 上 `NAS_SUDO=1 python3 /tmp/<name>/test_xxx.py`。脚本对应：`test_cast_pref_backend.py`、`test_webcast_stop.py`、`test_autonext_nas.py`、`test_autonext_direct_nas.py`。
 - 前端：`node tests/test_cast_pref_frontend.mjs`（本地 `src/index.html` + 拦截 API，无需 NAS）；`node tests/test_webcast_frontend.mjs`（默认取本机 `http://127.0.0.1:18098/index.html`，要测线上时用 `WEB_PLAYER_URL=http://<NAS_IP>:18098 node tests/test_webcast_frontend.mjs`）。
 - 跨项目契约：`python3 tests/test_voice_bridge_contract.py`（加载真实 `tv_player.py`，含进度跳转口令与接口字段核对）。
-- 最近投屏记录与跳转：`python3 tests/test_dlna_last_cast.py`（离线验证 `.last_cast.json` 持久化、无片名 seek 绝对/相对跳转、活跃会话进度优先、越界钳制、无设备控制沿用最近投屏设备、无记录错误码）。
+- 按设备投屏记录与房间控制/跳转：`python3 tests/test_dlna_last_cast.py`（离线验证 `.last_cast.json` 按设备分档持久化、旧格式迁移、按音箱房间/显式 room/显式设备定位、两个房间互不串台、无记录房间 404、无片名 seek 绝对/相对跳转、活跃会话进度优先、越界钳制、原画直推回退、无记录错误码）。
 - 签名与鉴权专项：`python3 tests/test_stream_sign.py`（自动在临时目录生成假 `.env`，纯离线验证 HMAC 覆盖路径/查询参数/过期时间、`CAST_LINK_SIGN_TTL`、401 门禁、登录 Cookie；设 `UGW_SIGN_HTTP=1` 可加跑本地 HTTP 端到端用例）。
 - 页面配置上游：`python3 tests/test_upstream_config.py`（离线假上游验证 `.env` 原子更新/备份、Jellyfin API Key 与账号密码、绿联账号密码校验、`/api/upstream` GET 不泄露密钥、错误凭据不落盘）。
 
 ## 与语音桥的衔接契约
 
-`xiaomi_voice_bridge` 只做口令解析、HTTP 调用和 HA 事件，本服务负责搜索选片、DLNA 发现/控制、转码/字幕与进度。唯一衔接面是 `docs/api-contract.json`（v1.1：`/api/voice/cast`、`/api/dlna/control`、`xiaomi_voice_bridge_tv_result`、可选 `X-API-Key`；DLNA 控制不返回进度，进度由 NAS 流输出自记）。`/api/voice/cast` 支持可选 `kind`（movie/series/variety/documentary/anime）用于同名条目类型偏好；片名被听错（如「两清十五日」→《两京十五日》）时按局部片段回查 + 相似度兜底；剧集/综艺按季集解析，缺失 `IndexNumber` 的分集用名称 `SxxExx` 恢复。`/api/dlna/control` 支持 `action=seek`（`position` 绝对秒 / `delta` 相对秒），未指定 `device`/片名时默认用最近一次投屏记录（状态目录 `.last_cast.json`，含条目、电视、档位与当前进度）重新下发流到目标时间；暂停/继续/停止未指定设备时也沿用该记录的电视。若记录是原画直推（direct），非零跳转会改用「仅转音频」档（视频流 copy、不重编码）以便按起点裁剪，跳回 0 秒仍保持 direct。后端地址 `tv_cast_base` 与密钥 `tv_cast_api_key` 通过 HA 配置根私有文件 `xiaomi_voice_bridge_site.json` 注入，两边不共享代码或私有配置；上游从绿联换 Jellyfin 属本服务内部变更，契约不变则语音桥零改动。联合冒烟测试：`python3 tests/test_voice_bridge_contract.py`。
+`xiaomi_voice_bridge` 只做口令解析、HTTP 调用和 HA 事件，本服务负责搜索选片、DLNA 发现/控制、转码/字幕与进度。唯一衔接面是 `docs/api-contract.json`（v1.1：`/api/voice/cast`、`/api/dlna/control`、`xiaomi_voice_bridge_tv_result`、可选 `X-API-Key`；DLNA 控制不返回进度，进度由 NAS 流输出自记）。`/api/voice/cast` 支持可选 `kind`（movie/series/variety/documentary/anime）用于同名条目类型偏好；片名被听错（如「两清十五日」→《两京十五日》）时按局部片段回查 + 相似度兜底；剧集/综艺按季集解析，缺失 `IndexNumber` 的分集用名称 `SxxExx` 恢复。`/api/dlna/control` 支持 `action=seek`（`position` 绝对秒 / `delta` 相对秒），投屏记录按**设备维度**分档持久化在状态目录 `.last_cast.json`（`devices` 每台电视保留自己的条目/档位/进度，`speakers`/`rooms` 记录音箱→房间→设备映射）；未指定 `device` 时按触发音箱所在房间定位该房间电视（语音桥按 HA 区域解析后随请求传 `room`，缺省用历史音箱映射），暂停/继续/停止/跳转都只作用于该房间设备，房间无投屏记录时返回 404 `no_cast` 而不串台；仅当请求完全没有设备/音箱/房间信息时才回退全局最近一条。若记录是原画直推（direct），非零跳转会改用「仅转音频」档（视频流 copy、不重编码）以便按起点裁剪，跳回 0 秒仍保持 direct。`/api/voice/cast` 也接受可选 `room`，首次投屏即学习该房间的设备映射。后端地址 `tv_cast_base` 与密钥 `tv_cast_api_key` 通过 HA 配置根私有文件 `xiaomi_voice_bridge_site.json` 注入，两边不共享代码或私有配置；上游从绿联换 Jellyfin 属本服务内部变更，契约不变则语音桥零改动。联合冒烟测试：`python3 tests/test_voice_bridge_contract.py`。
 
 ## 隐私与配置约定
 

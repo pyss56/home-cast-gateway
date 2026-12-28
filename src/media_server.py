@@ -25,7 +25,7 @@
 import http.server, socketserver, subprocess, re, sys, time, os, json, ssl
 import urllib.request, urllib.parse, urllib.error
 import socket, xml.etree.ElementTree as ET, threading
-import hashlib, hmac, base64, difflib
+import hashlib, hmac, base64, difflib, copy
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -767,7 +767,8 @@ _PROGRESS = None           # .play_progress.json 内存镜像 {'version':1,'reco
 _CAST_CONTEXT = {}         # itemId -> 最近一次投屏上下文（uid/speaker/device/title/...）
 _CAST_CONTEXT_LOCK = threading.Lock()
 _LAST_CAST = {'item': '', 'ts': 0.0}   # 最近一次投屏（item/ts），防止旧流的自动下一集串台
-_LAST_CAST_FULL = {}        # 最近一次投屏完整上下文（itemId/device/options/position），落盘 .last_cast.json
+_CAST_STORE = None          # 按设备分档的投屏记录 {'version':2,'devices':{},'speakers':{},'rooms':{}}，落盘 .last_cast.json
+_CAST_STORE_LOCK = threading.RLock()
 _LAST_CAST_SAVE_TS = 0.0
 _WEB_CAST_NOTICE = {'seq': 0, 'ts': 0.0, 'item': '', 'uid': 0, 'source': '', 'device': ''}  # 投屏广播序号，Web 端据此停播
 _WEB_CAST_LOCK = threading.Lock()
@@ -1194,8 +1195,319 @@ def spawn_progress_report(uid, item_id, position, paused=False):
     threading.Thread(target=work, daemon=True).start()
 
 
+def _empty_cast_store():
+    return {'version': 2, 'devices': {}, 'speakers': {}, 'rooms': {}, 'updatedAt': 0.0}
+
+
+def _cast_device_key(rec):
+    """设备维度主键：优先设备 IP/host，其次 controlURL 主机名，最后设备名。"""
+    rec = rec or {}
+    host = str(rec.get('device') or '').strip()
+    if not host:
+        ctrl = str(rec.get('controlURL') or '')
+        if ctrl.startswith('http://'):
+            host = urllib.parse.urlparse(ctrl).hostname or ''
+    if not host:
+        host = str(rec.get('deviceName') or '').strip()
+    return host
+
+
+def _norm_room(name):
+    """房间名归一化：去空白/尾部「的」与「电视/大屏」后缀（客厅电视→客厅）。"""
+    s = re.sub(r'\s+', '', str(name or '')).strip()
+    if s.endswith('的'):
+        s = s[:-1]
+    for suf in ('电视机', '电视', '大屏'):
+        if s.endswith(suf) and len(s) > len(suf):
+            s = s[:-len(suf)]
+            break
+    return s
+
+
+def _room_matches(a, b):
+    na, nb = _norm_room(a), _norm_room(b)
+    return bool(na and nb and na == nb)
+
+
+def _normalize_cast_store(raw):
+    store = _empty_cast_store()
+    if not isinstance(raw, dict):
+        return store
+    if isinstance(raw.get('devices'), dict):
+        for k, r in raw['devices'].items():
+            if not isinstance(r, dict) or not r.get('itemId'):
+                continue
+            rec = dict(r)
+            key = str(k or _cast_device_key(rec))
+            if not key:
+                continue
+            rec.setdefault('device', key)
+            rec.setdefault('room', '')
+            store['devices'][key] = rec
+        for k, v in (raw.get('speakers') or {}).items():
+            if isinstance(v, dict):
+                store['speakers'][str(k)] = dict(v)
+        for k, v in (raw.get('rooms') or {}).items():
+            if isinstance(v, dict):
+                store['rooms'][str(k)] = dict(v)
+        try:
+            store['updatedAt'] = float(raw.get('updatedAt') or 0)
+        except Exception:
+            pass
+        return store
+    # 旧版单条记录（顶层直接是 itemId/device/...）→ 迁移为该设备自己的记录
+    if raw.get('itemId'):
+        rec = dict(raw)
+        key = _cast_device_key(rec) or str(rec.get('itemId'))
+        rec.setdefault('device', key)
+        rec.setdefault('room', '')
+        store['devices'][key] = rec
+        try:
+            store['updatedAt'] = float(rec.get('updatedAt') or rec.get('ts') or 0)
+        except Exception:
+            store['updatedAt'] = 0.0
+        room = str(rec.get('room') or '')
+        if room:
+            store['rooms'][room] = {
+                'device': key, 'deviceName': rec.get('deviceName') or '',
+                'controlURL': rec.get('controlURL') or '',
+                'avService': rec.get('avService') or _DLNA_AVT_SVC,
+                'updatedAt': store['updatedAt'],
+            }
+        speaker = str(rec.get('speaker') or '')
+        if speaker and speaker != 'web':
+            store['speakers'][speaker] = {
+                'room': room, 'device': key,
+                'deviceName': rec.get('deviceName') or '',
+                'updatedAt': store['updatedAt'],
+            }
+    return store
+
+
+def _cast_store():
+    """读取内存中的按设备投屏记录（首次调用懒加载 .last_cast.json 并兼容旧格式）。"""
+    global _CAST_STORE
+    if _CAST_STORE is not None:
+        return _CAST_STORE
+    raw = None
+    try:
+        with open(LAST_CAST_FILE, encoding='utf-8') as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        sys.stderr.write('load last cast failed: %s\n' % e)
+    _CAST_STORE = _normalize_cast_store(raw)
+    return _CAST_STORE
+
+
+def _cast_store_snapshot():
+    with _CAST_STORE_LOCK:
+        return copy.deepcopy(_cast_store())
+
+
+def _speaker_meta(store, speaker):
+    sp = str(speaker or '').strip()
+    if not sp:
+        return None
+    meta = (store.get('speakers') or {}).get(sp)
+    if isinstance(meta, dict):
+        return meta
+    spl = sp.lower()
+    for k, v in (store.get('speakers') or {}).items():
+        if not isinstance(v, dict):
+            continue
+        kl = str(k).lower()
+        if kl and (spl in kl or kl in spl):
+            return v
+    return None
+
+
+def _match_device_record(store, want):
+    """按设备名/主机/controlURL/房间子串匹配某台电视自己的投屏记录。"""
+    w = str(want or '').strip().lower()
+    if not w:
+        return None, ''
+    recs = store.get('devices') or {}
+    for k, r in recs.items():
+        if str(k).lower() == w:
+            return dict(r), str(k)
+    for k, r in recs.items():
+        if str(r.get('deviceName') or '').lower() == w:
+            return dict(r), str(k)
+    best = None
+    for k, r in recs.items():
+        hay = ' '.join(str(r.get(x) or '') for x in
+                       ('deviceName', 'device', 'controlURL', 'room')).lower()
+        if w in hay:
+            cand = (float(r.get('updatedAt') or 0), r, str(k))
+            if best is None or cand[0] > best[0]:
+                best = cand
+    if best:
+        return dict(best[1]), best[2]
+    return None, ''
+
+
+def _room_record(store, room):
+    """按房间找设备记录：先查房间→设备映射，再退回记录自带的 room 字段。"""
+    if not _norm_room(room):
+        return None, ''
+    for rname, meta in (store.get('rooms') or {}).items():
+        if not _room_matches(rname, room):
+            continue
+        key = str((meta or {}).get('device') or '')
+        rec = (store.get('devices') or {}).get(key)
+        if isinstance(rec, dict):
+            return dict(rec), key
+        # 映射存在但该设备条目记录已被清掉：保留控制地址，供暂停/继续/停止使用
+        return ({
+            'device': key,
+            'deviceName': str((meta or {}).get('deviceName') or ''),
+            'controlURL': str((meta or {}).get('controlURL') or ''),
+            'avService': str((meta or {}).get('avService') or _DLNA_AVT_SVC),
+            'room': str(rname),
+            'updatedAt': float((meta or {}).get('updatedAt') or 0),
+        }, key)
+    best = None
+    for k, r in (store.get('devices') or {}).items():
+        if _room_matches(r.get('room'), room):
+            cand = (float(r.get('updatedAt') or 0), r, str(k))
+            if best is None or cand[0] > best[0]:
+                best = cand
+    if best:
+        return dict(best[1]), best[2]
+    return None, ''
+
+
+def _speaker_record(store, speaker):
+    """按音箱找记录：优先音箱所在房间的设备记录，其次该音箱上次投屏的设备/条目。"""
+    meta = _speaker_meta(store, speaker)
+    if meta:
+        room = str(meta.get('room') or '')
+        if room:
+            rec, key = _room_record(store, room)
+            if rec:
+                return rec, key
+        key = str(meta.get('device') or '')
+        rec = (store.get('devices') or {}).get(key)
+        if isinstance(rec, dict):
+            return dict(rec), key
+    sp = str(speaker or '').strip()
+    if not sp:
+        return None, ''
+    best = None
+    for k, r in (store.get('devices') or {}).items():
+        if str(r.get('speaker') or '') != sp:
+            continue
+        cand = (float(r.get('updatedAt') or 0), r, str(k))
+        if best is None or cand[0] > best[0]:
+            best = cand
+    if best:
+        return dict(best[1]), best[2]
+    return None, ''
+
+
+def _latest_cast_record(store):
+    best = None
+    for k, r in (store.get('devices') or {}).items():
+        if not isinstance(r, dict) or not r.get('itemId'):
+            continue
+        cand = (float(r.get('updatedAt') or 0), r, str(k))
+        if best is None or cand[0] > best[0]:
+            best = cand
+    if best:
+        return dict(best[1]), best[2]
+    return None, ''
+
+
+def _speaker_room(store, speaker):
+    meta = _speaker_meta(store, speaker)
+    return str((meta or {}).get('room') or '').strip()
+
+
+def resolve_cast_target(req, store=None):
+    """按设备维度定位投屏记录：显式 device > 音箱所在房间 > 音箱自身 > 全局最近。
+
+    返回 {'record', 'deviceKey', 'room', 'speaker', 'selector'}；请求带房间（或音箱已有
+    房间映射）但该房间没有设备记录时 record 为空且 selector='room_missing'，调用方据此
+    报错，不能串到别的房间的电视上。
+    """
+    req = req or {}
+    store = store if isinstance(store, dict) else _cast_store_snapshot()
+    want_dev = str(req.get('device') or '').strip()
+    room = str(req.get('room') or '').strip()
+    speaker = str(req.get('speaker') or '').strip()
+    if want_dev:
+        rec, key = _match_device_record(store, want_dev)
+        return {'record': rec or {}, 'deviceKey': key or '', 'room': room,
+                'speaker': speaker, 'selector': 'device' if rec else 'device_missing'}
+    if not room and speaker:
+        room = _speaker_room(store, speaker)
+    if room:
+        rec, key = _room_record(store, room)
+        return {'record': rec or {}, 'deviceKey': key or '', 'room': room,
+                'speaker': speaker, 'selector': 'room' if rec else 'room_missing'}
+    if speaker:
+        rec, key = _speaker_record(store, speaker)
+        if rec:
+            return {'record': rec, 'deviceKey': key, 'room': str(rec.get('room') or ''),
+                    'speaker': speaker, 'selector': 'speaker'}
+    rec, key = _latest_cast_record(store)
+    return {'record': rec or {}, 'deviceKey': key or '',
+            'room': str((rec or {}).get('room') or ''), 'speaker': speaker,
+            'selector': 'latest' if rec else 'none'}
+
+
+def find_cast_record_by_item(store, item_id, prefer=None):
+    item_id = str(item_id or '')
+    if not item_id:
+        return None, ''
+    pref_key = str((prefer or {}).get('deviceKey') or '')
+    recs = store.get('devices') or {}
+    if pref_key and isinstance(recs.get(pref_key), dict) and str(recs[pref_key].get('itemId')) == item_id:
+        return dict(recs[pref_key]), pref_key
+    best = None
+    for k, r in recs.items():
+        if str(r.get('itemId') or '') != item_id:
+            continue
+        cand = (float(r.get('updatedAt') or 0), r, str(k))
+        if best is None or cand[0] > best[0]:
+            best = cand
+    if best:
+        return dict(best[1]), best[2]
+    return None, ''
+
+
+def _cast_target_missing(target):
+    sel = str((target or {}).get('selector') or '')
+    room = str((target or {}).get('room') or '').strip()
+    if sel == 'room_missing' and room:
+        return VoiceCastError(404, '「%s」还没有投屏记录，请先投屏' % room, 'no_cast')
+    if sel == 'device_missing':
+        return VoiceCastError(404, '该设备还没有投屏记录，请先投屏', 'no_cast')
+    return VoiceCastError(404, '还没有投屏记录，请先投屏后再控制', 'no_cast')
+
+
+def pick_cast_device_for_room(want='', room=''):
+    """投屏选电视：显式 device 走匹配；房间有历史映射用同一台；否则走 SSDP 默认选择。"""
+    if str(want or '').strip():
+        return pick_dlna_device(want)
+    if str(room or '').strip():
+        rec, _key = _room_record(_cast_store_snapshot(), room)
+        ctrl = str((rec or {}).get('controlURL') or '')
+        if ctrl.startswith('http://'):
+            host = str((rec or {}).get('device') or urllib.parse.urlparse(ctrl).hostname or '')
+            return {
+                'name': str((rec or {}).get('deviceName') or host),
+                'host': host,
+                'controlURL': ctrl,
+                'avTransportService': str((rec or {}).get('avService') or _DLNA_AVT_SVC),
+            }
+    return pick_dlna_device('')
+
+
 def remember_cast_context(item_id, ctx):
-    """登记最近一次投屏上下文，并把完整记录持久化到 .last_cast.json。"""
+    """登记一次投屏并按设备分档持久化到 .last_cast.json（v2：devices/speakers/rooms）。"""
     global _LAST_CAST_SAVE_TS
     ctx = dict(ctx or {})
     now = time.time()
@@ -1208,12 +1520,39 @@ def remember_cast_context(item_id, ctx):
         rec['position'] = 0.0
     rec.setdefault('display', ctx.get('display') or ctx.get('title') or '')
     rec['updatedAt'] = now
-    with _CAST_CONTEXT_LOCK:
+    key = _cast_device_key(rec) or str(rec.get('controlURL') or '') or str(item_id)
+    rec['device'] = str(rec.get('device') or key)
+    room = str(rec.get('room') or '').strip()
+    speaker = str(rec.get('speaker') or '').strip()
+    with _CAST_STORE_LOCK:
+        store = _cast_store()
+        if not room and speaker and speaker != 'web':
+            room = _speaker_room(store, speaker)
+        if not room:
+            old = store['devices'].get(key) or {}
+            room = str(old.get('room') or '').strip()
+        rec['room'] = room
+        ctx['room'] = room
+        store['devices'][key] = rec
+        store['updatedAt'] = now
+        if room:
+            store['rooms'][room] = {
+                'device': key,
+                'deviceName': str(rec.get('deviceName') or ''),
+                'controlURL': str(rec.get('controlURL') or ''),
+                'avService': str(rec.get('avService') or _DLNA_AVT_SVC),
+                'updatedAt': now,
+            }
+        if speaker and speaker != 'web':
+            store['speakers'][speaker] = {
+                'room': room,
+                'device': key,
+                'deviceName': str(rec.get('deviceName') or ''),
+                'updatedAt': now,
+            }
         _CAST_CONTEXT[str(item_id)] = ctx
         _LAST_CAST['item'] = str(item_id)
         _LAST_CAST['ts'] = now
-        _LAST_CAST_FULL.clear()
-        _LAST_CAST_FULL.update(rec)
         _LAST_CAST_SAVE_TS = now
         with _WEB_CAST_LOCK:
             _WEB_CAST_NOTICE['seq'] += 1
@@ -1226,59 +1565,73 @@ def remember_cast_context(item_id, ctx):
             old = sorted(_CAST_CONTEXT.items(), key=lambda kv: float(kv[1].get('ts') or 0))
             for k, _v in old[:len(old) - 100]:
                 _CAST_CONTEXT.pop(k, None)
-    try:
-        _atomic_write_json(LAST_CAST_FILE, rec, 0o600)
-    except Exception as e:
-        sys.stderr.write('save last cast failed: %s\n' % e)
+        try:
+            _atomic_write_json(LAST_CAST_FILE, store, 0o600)
+        except Exception as e:
+            sys.stderr.write('save last cast failed: %s\n' % e)
 
 
-def load_last_cast():
-    """读取最近一次投屏记录（内存优先，冷启动回退 .last_cast.json）。"""
-    with _CAST_CONTEXT_LOCK:
-        if _LAST_CAST_FULL:
-            return dict(_LAST_CAST_FULL)
-    try:
-        with open(LAST_CAST_FILE, encoding='utf-8') as f:
-            raw = json.load(f)
-        if isinstance(raw, dict) and raw.get('itemId'):
-            with _CAST_CONTEXT_LOCK:
-                if not _LAST_CAST_FULL:
-                    _LAST_CAST_FULL.update(raw)
-                return dict(_LAST_CAST_FULL)
-    except FileNotFoundError:
-        pass
-    except Exception as e:
-        sys.stderr.write('load last cast failed: %s\n' % e)
-    return {}
+def load_last_cast(device=None, room=None, speaker=None, item_id=None):
+    """读取最近投屏记录（可按设备/房间/音箱/条目定位；不传则返回全局最近一条）。"""
+    with _CAST_STORE_LOCK:
+        store = copy.deepcopy(_cast_store())
+    if item_id:
+        rec, _key = find_cast_record_by_item(store, item_id)
+        if rec:
+            return rec
+    if device:
+        rec, _key = _match_device_record(store, device)
+        if rec:
+            return rec
+    if room:
+        rec, _key = _room_record(store, room)
+        if rec:
+            return rec
+    if speaker:
+        rec, _key = _speaker_record(store, speaker)
+        if rec:
+            return rec
+    rec, _key = _latest_cast_record(store)
+    return rec or {}
 
 
-def update_last_cast_position(item_id, pos, force=False):
-    """同步最近一次投屏记录的播放进度；最多每 20 秒落盘一次，关键节点 force=True。"""
+def update_last_cast_position(item_id, pos, force=False, device=None):
+    """同步某台电视投屏记录的播放进度；最多每 20 秒落盘一次，关键节点 force=True。"""
     global _LAST_CAST_SAVE_TS
     now = time.time()
-    persist = False
-    rec = None
-    with _CAST_CONTEXT_LOCK:
-        if str(_LAST_CAST_FULL.get('itemId') or '') != str(item_id):
-            return
+    payload = None
+    with _CAST_STORE_LOCK:
+        store = _cast_store()
+        changed = False
+        dev = str(device or '').strip().lower()
+        for k, r in (store.get('devices') or {}).items():
+            if not isinstance(r, dict) or str(r.get('itemId')) != str(item_id):
+                continue
+            if dev:
+                hay = ' '.join(str(r.get(x) or '') for x in
+                               ('device', 'deviceName', 'controlURL')).lower()
+                if dev != str(k).lower() and dev not in hay and str(k).lower() not in dev:
+                    continue
+            try:
+                r['position'] = max(0.0, float(pos or 0))
+            except Exception:
+                continue
+            r['updatedAt'] = now
+            changed = True
+        if changed:
+            store['updatedAt'] = now
+            if force or now - _LAST_CAST_SAVE_TS >= 20.0:
+                _LAST_CAST_SAVE_TS = now
+                payload = copy.deepcopy(store)
+    if payload is not None:
         try:
-            _LAST_CAST_FULL['position'] = max(0.0, float(pos or 0))
-        except Exception:
-            return
-        _LAST_CAST_FULL['updatedAt'] = now
-        if force or now - _LAST_CAST_SAVE_TS >= 20.0:
-            _LAST_CAST_SAVE_TS = now
-            persist = True
-            rec = dict(_LAST_CAST_FULL)
-    if persist and rec is not None:
-        try:
-            _atomic_write_json(LAST_CAST_FILE, rec, 0o600)
+            _atomic_write_json(LAST_CAST_FILE, payload, 0o600)
         except Exception as e:
             sys.stderr.write('persist last cast position failed: %s\n' % e)
 
 
 def current_cast_position(last=None):
-    """最近一次投屏的当前进度：优先活跃流会话，否则用记录里的 position。"""
+    """指定投屏记录的当前进度：优先活跃流会话，否则用记录里的 position。"""
     last = last if isinstance(last, dict) else load_last_cast()
     item = str((last or {}).get('itemId') or '')
     host = str((last or {}).get('device') or '')
@@ -1317,19 +1670,8 @@ def mark_cast_sessions_superseded(item_id, host=''):
                     if host and str(cli) != host:
                         continue
                     sess['superseded'] = True
-                    sess['stopped'] = True
         except Exception:
             pass
-    try:
-        with _AUTO_NEXT_LOCK:
-            for rec in _AUTO_NEXT_PENDING.values():
-                if str(rec.get('item') or '') == item_id:
-                    if host and str(rec.get('host') or '') != host:
-                        continue
-                    rec['sess']['stopped'] = True
-                    rec['sess']['superseded'] = True
-    except Exception:
-        pass
 
 
 def get_cast_context(item_id):
@@ -1383,7 +1725,7 @@ def progress_tick(cur, pos, paused=False, force_report=False, now=None):
         return
     meta = cur.get('meta') or {}
     save_local_progress(uid, item, pos, duration=cur.get('duration'), meta=meta)
-    update_last_cast_position(item, pos, force=force_report)
+    update_last_cast_position(item, pos, force=force_report, device=meta.get('device') or None)
     if UPSTREAM_PROGRESS_REPORT and (force_report or now - float(cur.get('last_ug_ts') or 0) >= 9.0):
         cur['last_ug_ts'] = now
         spawn_progress_report(uid, item, pos, paused)
@@ -2029,11 +2371,12 @@ def parse_dlna_time_seek(value):
 
 
 def pick_control_device(req, last=None):
-    """控制/跳转目标设备：显式 device 优先，否则沿用最近一次投屏记录里的电视。"""
+    """控制目标设备：显式 device 优先；否则用按设备/房间定位到的投屏记录里的电视。"""
     want = str((req or {}).get('device') or '').strip()
     if want:
         return pick_dlna_device(want)
-    last = last if isinstance(last, dict) else load_last_cast()
+    if last is None:
+        last = resolve_cast_target(req).get('record') or {}
     ctrl = str((last or {}).get('controlURL') or '')
     host = str((last or {}).get('device') or '')
     if ctrl.startswith('http://'):
@@ -2043,7 +2386,7 @@ def pick_control_device(req, last=None):
             'controlURL': ctrl,
             'avTransportService': str(last.get('avService') or _DLNA_AVT_SVC),
         }
-    return pick_dlna_device('')
+    raise VoiceCastError(404, '还没有可控制的投屏记录，请先投屏', 'no_cast')
 
 
 def pick_dlna_device(want=''):
@@ -2483,6 +2826,7 @@ def _auto_next_push(key, item, sess, ctx_snapshot, next_ep, delay):
                 'speaker': ctx_snapshot.get('speaker') or '',
                 'device': ctx_snapshot.get('device') or '',
                 'deviceName': ctx_snapshot.get('deviceName') or '',
+                'room': ctx_snapshot.get('room') or '',
                 'controlURL': ctrl,
                 'avService': svc,
                 'title': next_ep.get('title') or '',
@@ -3974,6 +4318,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 'speaker': speaker,
                 'device': host,
                 'deviceName': '',
+                'room': str(req.get('room') or ''),
                 'controlURL': ctrl,
                 'avService': svc,
                 'title': out.get('title') or '',
@@ -4016,9 +4361,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         transcode = bool(opts['transcode'])
         want_dev = str(req.get('device') or '').strip()
         speaker = str(req.get('speaker') or '').strip()
+        room = str(req.get('room') or '').strip()
         try:
             res = resolve_voice_query(raw, speaker=speaker, kind=kind)
-            dev = pick_dlna_device(want_dev)
+            if not room and speaker:
+                room = _speaker_room(_cast_store_snapshot(), speaker)
+            dev = pick_cast_device_for_room(want_dev, room)
             base = DLNA_STREAM_BASE
             out = dlna_send_play(
                 dev.get('controlURL'), dev.get('avTransportService') or _DLNA_AVT_SVC,
@@ -4032,6 +4380,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 'speaker': speaker,
                 'device': dev_info['host'],
                 'deviceName': dev_info['name'],
+                'room': room,
                 'controlURL': dev.get('controlURL') or '',
                 'avService': dev.get('avTransportService') or _DLNA_AVT_SVC,
                 'title': res.get('title') or '',
@@ -4093,20 +4442,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
             access_log(self.client_address[0], 'POST', '/api/voice/cast', 502,
                        'query=%s err=%s' % (raw[:30], str(e)[:120]))
 
-    def _dlna_seek_info(self, req, last):
-        """跳转到指定时间：复用最近一次投屏记录（条目/电视/档位），重投到目标起点。"""
-        item = str(req.get('itemId') or (last or {}).get('itemId') or '').strip()
-        if not item:
-            raise VoiceCastError(404, '还没有投屏记录，请先投屏后再快进', 'no_cast')
+    def _dlna_seek_info(self, req, target=None):
+        """跳转到指定时间：按设备维度取该设备的投屏记录（条目/电视/档位），重投到目标起点。"""
+        target = target if isinstance(target, dict) else resolve_cast_target(req)
+        want_item = str(req.get('itemId') or '').strip()
+        store = _cast_store_snapshot()
         ctx = None
-        if str((last or {}).get('itemId') or '') == item:
-            ctx = dict(last)
+        if want_item:
+            rec, _key = find_cast_record_by_item(store, want_item, prefer=target)
+            if rec:
+                ctx = dict(rec)
+            elif str((target.get('record') or {}).get('itemId') or '') == want_item:
+                ctx = dict(target.get('record') or {})
+            else:
+                hit = get_cast_context(want_item)
+                if hit:
+                    ctx = dict(hit)
+            if not ctx:
+                raise VoiceCastError(404, '没有找到该条目的投屏记录，请重新投屏', 'no_cast')
         else:
-            hit = get_cast_context(item)
-            if hit:
-                ctx = dict(hit)
-        if not ctx or not str(ctx.get('controlURL') or '').startswith('http://'):
-            raise VoiceCastError(404, '没有找到该条目的投屏记录，请重新投屏', 'no_cast')
+            rec = target.get('record') or {}
+            if not rec or not rec.get('itemId'):
+                raise _cast_target_missing(target)
+            ctx = dict(rec)
+        item = str(ctx.get('itemId') or want_item or '').strip()
+        if not item:
+            raise _cast_target_missing(target)
+        if not str(ctx.get('controlURL') or '').startswith('http://'):
+            raise VoiceCastError(404, '没有找到该设备的投屏地址，请重新投屏', 'no_cast')
         raw_pos = req.get('position')
         raw_delta = req.get('delta')
         if raw_pos is None and raw_delta is None:
@@ -4115,24 +4478,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         relative = False
         try:
             if raw_pos is not None:
-                target = float(raw_pos)
+                target_pos = float(raw_pos)
             else:
-                target = curpos + float(raw_delta)
+                target_pos = curpos + float(raw_delta)
                 relative = True
         except Exception:
             raise VoiceCastError(400, 'position/delta 不是有效秒数', 'bad_request')
         dur = float(ctx.get('duration') or 0) or float(item_duration_seconds(item) or 0)
-        if target < 0:
-            target = 0.0
+        if target_pos < 0:
+            target_pos = 0.0
         if dur > 0:
-            target = min(target, max(0.0, dur - 1.0))
+            target_pos = min(target_pos, max(0.0, dur - 1.0))
         opts = normalize_cast_options({
             'mode': ctx.get('mode') or ('high' if _as_bool(ctx.get('transcode'), True) else 'direct'),
             'audioTrack': ctx.get('audioTrack') or 0,
             'subtitleMode': ctx.get('subtitleMode') or 'auto',
             'subtitleTrack': ctx.get('subtitleTrack') or 0,
         })
-        if opts['mode'] == 'direct' and target > 0:
+        if opts['mode'] == 'direct' and target_pos > 0:
             # 原画直推地址没有时间偏移参数；跳转改用「仅转音频」档：
             # 视频流原样 copy（不重编码），音频转 AAC，起点由 ffmpeg -ss 精确指定。
             opts = normalize_cast_options({
@@ -4146,14 +4509,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         host = str(ctx.get('device') or urllib.parse.urlparse(ctrl).hostname or '')
         base = str(ctx.get('streamBase') or DLNA_STREAM_BASE)
         mark_cast_sessions_superseded(item, host)
-        dlna_send_play(ctrl, svc, item, start=target, transcode=bool(opts['transcode']),
+        dlna_send_play(ctrl, svc, item, start=target_pos, transcode=bool(opts['transcode']),
                        fallback_title=str(ctx.get('display') or ctx.get('title') or ''),
                        opts=opts, base=base)
         newctx = dict(ctx)
         for k in ('itemId', 'ts', 'updatedAt'):
             newctx.pop(k, None)
-        newctx['start'] = target
-        newctx['position'] = target
+        newctx['start'] = target_pos
+        newctx['position'] = target_pos
         newctx['display'] = newctx.get('display') or ctx.get('title') or ''
         newctx['transcode'] = bool(opts['transcode'])
         newctx['mode'] = opts['mode']
@@ -4162,10 +4525,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         newctx['subtitleMode'] = opts['subtitleMode']
         newctx['subtitleTrack'] = opts['subtitleTrack']
         newctx['lastAction'] = 'seek'
+        if not newctx.get('room'):
+            newctx['room'] = str(target.get('room') or '')
         remember_cast_context(item, newctx)
         try:
             uid = int(newctx.get('uid') or _default_uid())
-            save_local_progress(uid, item, target, duration=dur or None, meta={
+            save_local_progress(uid, item, target_pos, duration=dur or None, meta={
                 'title': newctx.get('title') or '',
                 'seriesName': newctx.get('seriesName') or '',
                 'season': newctx.get('season') or 0,
@@ -4178,19 +4543,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             sys.stderr.write('seek save progress failed: %s\n' % e)
         dev_info = {'name': str(newctx.get('deviceName') or host or ''), 'host': host}
         access_log(self.client_address[0], 'POST', '/api/dlna/control', 200,
-                   'Seek item=%s pos=%.1f (from=%.1f rel=%s) dev=%s' % (
-                       item, target, curpos, relative, dev_info['name']))
+                   'Seek item=%s pos=%.1f (from=%.1f rel=%s) dev=%s room=%s' % (
+                       item, target_pos, curpos, relative, dev_info['name'],
+                       newctx.get('room') or '-'))
         return {
             'device': dev_info,
             'itemId': item,
-            'position': round(float(target), 1),
+            'position': round(float(target_pos), 1),
             'duration': int(dur or 0),
             'display': str(newctx.get('display') or ''),
         }
 
     def _dlna_control(self, req):
-        """已投屏电视的播放控制：暂停/继续/停止/跳转；未指定设备时沿用最近一次投屏记录。"""
+        """已投屏电视的播放控制：暂停/继续/停止/跳转。
+
+        投屏记录按设备分档；未指定 device 时按触发音箱所在房间定位设备
+        （请求带 room，或此前该音箱投屏时记下的房间映射），不会串到别的房间。
+        """
         act = str(req.get('action') or '').strip().lower()
+        room = str(req.get('room') or '').strip()
+        speaker = str(req.get('speaker') or '').strip()
         table = {
             'pause': ('Pause', '<InstanceID>0</InstanceID>'),
             'resume': ('Play', '<InstanceID>0</InstanceID><Speed>1</Speed>'),
@@ -4203,9 +4575,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         'code': 'bad_request'}, 400)
             return
         try:
-            last = load_last_cast()
+            target = resolve_cast_target(req)
             if act == 'seek':
-                info = self._dlna_seek_info(req, last)
+                info = self._dlna_seek_info(req, target)
                 self._json({'ok': True, 'action': 'seek',
                             'device': info.get('device') or {},
                             'itemId': info.get('itemId') or '',
@@ -4214,7 +4586,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             'display': info.get('display') or ''})
                 return
             soap_act, args = table[act]
-            dev = pick_control_device(req, last)
+            if not str(req.get('device') or '').strip() and not target.get('record'):
+                raise _cast_target_missing(target)
+            dev = pick_control_device(req, target.get('record') or None)
             svc = dev.get('avTransportService') or _DLNA_AVT_SVC
             soap_call(dev.get('controlURL'), svc, soap_act, args)
             host = str(dev.get('host') or '')
@@ -4227,7 +4601,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             dev_info = {'name': dev.get('name') or '', 'host': host}
             self._json({'ok': True, 'action': act, 'device': dev_info})
             access_log(self.client_address[0], 'POST', '/api/dlna/control', 200,
-                       '%s dev=%s' % (soap_act, dev_info['name']))
+                       '%s dev=%s room=%s speaker=%s' % (
+                           soap_act, dev_info['name'], room or '-', speaker or '-'))
         except VoiceCastError as e:
             self._json({'ok': False, 'error': str(e), 'code': e.code}, e.status)
             access_log(self.client_address[0], 'POST', '/api/dlna/control', e.status, str(e)[:120])

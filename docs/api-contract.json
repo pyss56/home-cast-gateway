@@ -31,7 +31,8 @@
         "query": "string，必填，剥离电视引导词后的片名/剧集名",
         "transcode": "boolean，默认 true；口令含「原画/直推」时为 false",
         "device": "string，可选，设备名子串",
-        "speaker": "string，可选，说话音箱/房间名，用于账号与续播绑定",
+        "speaker": "string，可选，说话音箱实体 id/名称，用于账号与续播绑定",
+        "room": "string，可选，音箱所在房间名（语音桥按 HA 区域解析；后端据此定位该房间的投屏设备）",
         "kind": "string，可选：movie | series | variety | documentary | anime；口令带影视类型词时用于同名条目偏好"
       },
       "successResponse": {
@@ -62,11 +63,12 @@
       "path": "/api/dlna/control",
       "request": {
         "action": "string，枚举 pause | resume | stop | seek（服务端另兼容 play / continue）",
-        "device": "string，可选，设备名子串；缺省沿用最近一次投屏记录里的电视",
-        "speaker": "string，可选，说话音箱/房间名",
+        "device": "string，可选，设备名子串；缺省时按音箱所在房间定位设备（记录按设备分档）",
+        "speaker": "string，可选，说话音箱实体 id/名称",
+        "room": "string，可选，音箱所在房间名；缺省房间时后端用该音箱历史投屏的房间映射",
         "position": "number，可选，seek 绝对目标秒",
         "delta": "number，可选，seek 相对当前进度的秒数（正快进、负快退）",
-        "itemId": "string，可选，seek 指定条目；缺省用最近一次投屏记录"
+        "itemId": "string，可选，seek 指定条目；缺省用按设备/房间定位到的该设备最近投屏记录"
       },
       "successResponse": {
         "ok": true,
@@ -103,7 +105,7 @@
     "parseCommand": {
       "play": "{action: 'play', query: string, transcode: boolean, kind?: 'movie' | 'series' | 'variety' | 'documentary' | 'anime'}",
       "control": "{action: 'pause' | 'resume' | 'stop'}",
-      "seek": "{action: 'seek', position: number} | {action: 'seek', delta: number}（可带「电视/投屏」也可不带片名，后端使用最近一次投屏记录）",
+      "seek": "{action: 'seek', position: number} | {action: 'seek', delta: number}（可带「电视/投屏」也可不带片名，后端按设备/音箱房间定位该设备的投屏记录）",
       "noMatch": "null（不接管，交回点歌/家电/小爱原生）"
     },
     "enabled": "tv_cast_enabled 为真且 tv_cast_base 非空才接管语音口令",
@@ -111,10 +113,10 @@
   },
   "invariants": [
     "语音桥只做口令解析、HTTP 调用与事件发射；不读媒体库、不拼流地址、不调用 SSDP/SOAP。",
-    "媒体服务只实现本契约；不依赖 Home Assistant 实体、音箱房间或语音口令分词规则。",
+    "媒体服务只实现本契约；不依赖 Home Assistant 实体或语音口令分词规则，房间名由语音桥解析后通过 room 字段传入。",
     "上游媒体源（绿联 /emby、Jellyfin）属媒体服务内部实现，变更不得破坏本契约。",
     "投屏进度由媒体服务从 NAS 实际输出流自记；DLNA 控制接口不返回播放进度，渲染器无需提供 GetPositionInfo。",
-    "最近一次投屏记录持久化在媒体服务状态目录 .last_cast.json；未指定片名/设备时控制与 seek 默认作用于该记录。",
+    "投屏记录按设备维度持久化在媒体服务状态目录 .last_cast.json（devices/speakers/rooms）；未指定设备时控制与 seek 按音箱所在房间定位该房间的设备记录，房间无记录时报错不串台，仅在无房间信息时回退全局最近一条。",
     "新增请求字段必须可选并向后兼容；破坏性变更需提升 contractVersion 并双端同步。"
   ],
   "validation": {

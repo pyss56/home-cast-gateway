@@ -217,6 +217,49 @@ check("seek_announce_text 生成位置播报",
       tv.seek_announce_text(seek_reply, {"action": "seek", "position": 600})
       == "好的，已跳到10分，《欢迎来龙餐馆》")
 
+# 房间解析：音箱实体/设备区域 → room 随请求发送（未指定 device 时后端按房间定位电视）
+_er = types.ModuleType("homeassistant.helpers.entity_registry")
+_dr = types.ModuleType("homeassistant.helpers.device_registry")
+_ar = types.ModuleType("homeassistant.helpers.area_registry")
+class _FakeEnt:
+    area_id = None
+    device_id = "dev-zw"
+class _FakeDev:
+    area_id = "zhu_wo"
+class _FakeArea:
+    name = "主卧"
+class _FakeEr:
+    def async_get(self, eid):
+        return _FakeEnt()
+class _FakeDr:
+    def async_get(self, did):
+        return _FakeDev()
+class _FakeAr:
+    def async_get_area(self, aid):
+        return _FakeArea()
+_er.async_get = lambda hass: _FakeEr()
+_dr.async_get = lambda hass: _FakeDr()
+_ar.async_get = lambda hass: _FakeAr()
+sys.modules["homeassistant.helpers.entity_registry"] = _er
+sys.modules["homeassistant.helpers.device_registry"] = _dr
+sys.modules["homeassistant.helpers.area_registry"] = _ar
+hass_room = _Hass()
+check("speaker_room 从音箱区域解析房间",
+      tv.speaker_room(hass_room, "media_player.xiaomi_l7a_a1b9_play_control") == "主卧")
+session.queue = [(200, cast_reply), (200, ctrl_reply), (200, seek_reply)]
+_ = asyncio.run(tv.handle_command(hass_room, "用电视看现在就出发",
+                                  "media_player.xiaomi_l7a_a1b9_play_control", cfg))
+check("投屏请求携带 room", session.calls[-1]["json"].get("room") == "主卧"
+      and session.calls[-1]["json"].get("speaker") == "media_player.xiaomi_l7a_a1b9_play_control")
+_ = asyncio.run(tv.handle_command(hass_room, "电视暂停",
+                                  "media_player.xiaomi_l7a_a1b9_play_control", cfg))
+check("控制请求携带 room", session.calls[-1]["json"].get("room") == "主卧"
+      and session.calls[-1]["json"].get("action") == "pause")
+_ = asyncio.run(tv.handle_command(hass_room, "快进到十分钟",
+                                  "media_player.xiaomi_l7a_a1b9_play_control", cfg))
+check("seek 请求携带 room", session.calls[-1]["json"].get("room") == "主卧"
+      and session.calls[-1]["json"].get("action") == "seek")
+
 # 故障隔离：服务端异常不得阻断语音主流程，仍发 ok=false 事件
 hostile = _FakeSession([])
 install_stubs(hostile)
