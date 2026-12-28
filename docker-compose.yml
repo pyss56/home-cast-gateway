@@ -1,0 +1,31 @@
+# 在部署目录放一个 .env（compose 变量，不入库）覆盖下列宿主机路径，例如：
+#   HCG_DATA_DIR=/path/to/web-player
+#   HCG_PT_DIR=/mnt/media/pt
+#   HCG_VIDEO_DIR=/mnt/media/video
+#   HCG_MUSIC_DIR=/mnt/media/music
+#   HCG_STUDY_DIR=/mnt/media/study
+# 容器内挂载点为 /data 与 /media/{pt,video,music,study}，需与应用 .env 的 JELLYFIN_PATH_MAP 对应，
+# 如 JELLYFIN_PATH_MAP=/pt/=>/media/pt/,/video/=>/media/video/,/music/=>/media/music/,/study/=>/media/study/
+services:
+  home-cast-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${HCG_IMAGE:-home-cast-gateway:local}
+    container_name: home-cast-gateway
+    # 用 host 模式：直接访问本机 Jellyfin 上游、保留 DLNA SSDP 多播与 LAN IP 探测
+    network_mode: host
+    devices:
+      - /dev/dri:/dev/dri
+    volumes:
+      - ${HCG_DATA_DIR:-/srv/home-cast-gateway/data}:/data
+      - ${HCG_PT_DIR:-/mnt/media/pt}:/media/pt:ro
+      - ${HCG_VIDEO_DIR:-/mnt/media/video}:/media/video:ro
+      - ${HCG_MUSIC_DIR:-/mnt/media/music}:/media/music:ro
+      - ${HCG_STUDY_DIR:-/mnt/media/study}:/media/study:ro
+    environment:
+      ENV_FILE: /data/.env
+      STATE_DIR: /data
+      LIBVA_DRIVER_NAME: iHD
+      LIBVA_DRIVERS_PATH: /usr/lib/jellyfin-ffmpeg/lib/dri
+    restart: unless-stopped

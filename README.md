@@ -1,0 +1,203 @@
+# home-cast-gateway
+
+绿联 NAS 上的 **DLNA 投屏网关 + 绿联/Jellyfin 上游适配器 + 语音桥后端**，附单页 Web 播放器。独立子项目，与 `../xiaomi_voice_bridge` 平级。
+
+> 项目原名 `ugreen-web-player`，2026-12-28 更名为 `home-cast-gateway` 以匹配实际职责。**不是另一套媒体服务器**：媒体库、元数据、搜索选片来自上游 Jellyfin（或绿联）；本项目只补播放服务器不做的投屏控制层。
+>
+> 更名只涉及项目名与仓库目录；线上部署路径 `/path/to/web-player/`、systemd 服务名 `ugreen-web`、Cookie 名 `ugw_auth`、`UPSTREAM_MODE=ugreen` 等部署/协议标识保持兼容未改。
+
+- 线上部署：NAS（内网地址见部署侧 `.env`，仓库不记录）→ `/path/to/web-player/`（`media_server.py` + `index.html`），systemd 服务 `ugreen-web`，端口 `18098`。
+- **上游底座（2026-12-28 起）**：`UPSTREAM_MODE=jellyfin` 指向本机 Jellyfin `http://127.0.0.1:8096`（单账号，静态 API Key 只存 NAS `.env`）；绿联 Emby 兼容层 `UPSTREAM_MODE=ugreen` 保留为可回退配置，两种上游共用同一套独立鉴权与本地进度。
+- **鉴权与进度（2026-12-28 起）**：18098 自己实现访问口令与程序密钥（与绿联/Jellyfin 账号体系完全解耦）；播放进度只记在本项目 `.play_progress.json`，**不回写播放服务器**。
+
+## 职责边界：为什么还需要这层网关
+
+| 能力 | Jellyfin / 绿联自带 | 18098 网关 |
+|---|---|---|
+| 片库扫描、元数据、搜索选集、账号登录 | ✅ | 复用上游，不自建 |
+| 投屏前统一设档位/第 N 音轨转 AAC/烧中文内封字幕 | ❌（DLNA 靠 XML Profile 自动选流） | ✅ Web `castPref` 统一控制 |
+| 哑渲染器自动下一集（继承投屏设置） | ❌ | ✅ 流结束由服务端推下一集 |
+| 投屏后 Web 停播、进度不侵入播放服务器 | ❌ | ✅ 本地 `.play_progress.json` |
+| 中文口语选集、音箱→档案映射、电视插座联动 | ❌ | 与 `xiaomi_voice_bridge` 契约衔接 |
+
+语音桥像配 Subsonic 一样只需 `tv_cast_base` + `tv_cast_api_key` 两项；上游是 Jellyfin 还是绿联由 NAS `.env` 的 `UPSTREAM_MODE` 决定，语音桥零感知。**什么时候可以退掉 18098**：电视侧换成可安装客户端（Jellyfin App / 盒子 / Chromecast 等），或上游 DLNA 插件成熟到能稳定指定档位与自动续集。
+
+## 目录
+
+| 路径 | 说明 |
+|---|---|
+| `src/media_server.py` | 后端工作副本（HTTP 服务、Jellyfin/绿联上游切换、独立鉴权、QSV 转码、字幕抽取/烧录、DLNA 投屏、自动下一集、语音投屏、投屏停播、`/api/tracks`、本地进度） |
+| `src/index.html` | 前端工作副本（单页 Web 播放器，登录弹窗、401 拦截、公网播放链接、Web 进度同步） |
+| `Dockerfile` | 容器镜像：从 `jellyfin/jellyfin:12.4` 取 QSV 版 ffmpeg，基于 `debian:trixie-slim` 运行（当前生产部署方式） |
+| `docker-compose.yml` | Compose 部署：host 网络、`/dev/dri` 透传、`/data` 配置状态卷与媒体只读挂载 |
+| `.dockerignore` | 构建上下文排除 `.env`、`snapshots/`、`TODO.md`、测试与工具等非镜像内容 |
+| `.github/workflows/docker.yml` | GitHub Actions：推送/PR 时构建镜像，非 PR 自动推送 GHCR（`ghcr.io/<owner>/<repo>`，标签含分支、tag、sha、latest） |
+| `docs/api-contract.json` | 与 `../xiaomi_voice_bridge` 之间的版本化投屏接口契约（v1.1，本服务为所有者） |
+| `tests/` | 后端端到端测试（跑在 NAS 独立实例 18099 + 假 SOAP 上，不碰线上）、前端 Playwright 测试与跨项目联合契约测试 |
+| `tools/` | NAS 文件读写与远程执行封装（`nas.mjs` / `nas_get.mjs` / `nas_put.mjs`）、HA WebSocket 调用、绿联登录/上报探测脚本 |
+| `snapshots/` | 本地冻结的线上版本快照（已忽略，不入库），仅用于本地对比/回滚参考 |
+| `TODO.md` | 待办主清单（仅本地保留，已加入 `.gitignore` 不随仓库发布） |
+
+## 版本状态（2026-12-28）
+
+| 位置 | media_server.py | index.html |
+|---|---|---|
+| 线上 NAS（Docker 容器 `home-cast-gateway`） | `df82a9982065d1ce68982e2cd37227e3`（已上线） | `edb70588ae4e5fffdd5626a3333e9c63`（已上线） |
+| `src/` 工作副本 | `df82a9982065d1ce68982e2cd37227e3`（与线上一致） | `edb70588ae4e5fffdd5626a3333e9c63`（与线上一致） |
+| `snapshots/` | `_live_media_server.py`（切 Jellyfin 前的线上备份）、`_media_server_current.py` | `_live_index.html`、`_index_current.html` |
+
+## 部署
+
+当前生产运行在 **Docker Compose** 中（`home-cast-gateway:local`），systemd 单元已 `disable` 并保留作回退。镜像为两阶段构建：
+- 构建阶段从本机已有的 `jellyfin/jellyfin:12.4` 复制 `/usr/lib/jellyfin-ffmpeg`（ffmpeg 8.1.3-Jellyfin，自带 iHD QSV 驱动与 libvpl）；
+- 运行阶段用 `debian:trixie-slim` + `python3` + CJK 字体（`fonts-noto-cjk`）+ ffmpeg 运行库，并把 `ffmpeg`/`ffprobe` 链接到 `/usr/bin`，兼容 `.env` 里已有的 `FFMPEG=/usr/bin/ffmpeg`。
+
+配置与运行状态通过 `/data` 卷持久化（`ENV_FILE=/data/.env`、`STATE_DIR=/data`）：`.env`、`.play_progress.json`、`.voice_bindings.json`、`.subcache/`、`access.log` 仍在宿主机 `/path/to/web-player/`。代码与字体在镜像内，媒体目录按 `.env` 的映射路径只读挂载；`network_mode: host` 保持访问 `127.0.0.1:8096` 上游、DLNA SSDP 多播和局域网 IP 探测。
+
+**方式 A：Docker Compose（当前生产）**
+
+前置条件：Docker / Compose；`/dev/dri/renderD128` 可透传；上游 Jellyfin 容器监听 `127.0.0.1:8096`；媒体目录已挂载。首次构建需要能拉取 `jellyfin/jellyfin:12.4` 与 `debian:trixie-slim` 基础镜像并访问 Debian 软件源。
+
+```bash
+# 1) 把构建上下文放到 NAS（示例目录 /path/to/home-cast-gateway/）
+#    需要：Dockerfile、docker-compose.yml、.dockerignore、src/media_server.py、src/index.html
+# 2) 在构建目录写 compose 变量文件 .env（不入库），把宿主机路径映射到容器：
+#    HCG_DATA_DIR=/path/to/web-player
+#    HCG_PT_DIR=/mnt/media/pt        # -> 容器 /media/pt
+#    HCG_VIDEO_DIR=/mnt/media/video  # -> 容器 /media/video
+#    HCG_MUSIC_DIR=/mnt/media/music  # -> 容器 /media/music
+#    HCG_STUDY_DIR=/mnt/media/study  # -> 容器 /media/study
+# 3) 构建镜像
+cd /path/to/home-cast-gateway && docker compose build
+# 4) 在 /path/to/web-player/.env 写好应用配置（chmod 600，示例见下；含 JELLYFIN_PATH_MAP）
+# 5) 若旧 systemd 还在跑，先停用并禁用，避免抢占 18098
+systemctl disable --now ugreen-web
+# 6) 启动容器（healthcheck 约 10–30 秒后变 healthy）
+docker compose up -d
+# 7) 验证
+docker compose ps
+curl -s http://127.0.0.1:18098/health
+docker compose exec home-cast-gateway vainfo | head -n 12   # 应显示 iHD 驱动
+```
+
+- **升级发布**：更新构建目录里的 `src/media_server.py` / `src/index.html`，执行 `docker compose build && docker compose up -d`（配置和状态在 `/data` 卷中不受影响）。
+- **回退 systemd**：`docker compose down`，再 `systemctl enable --now ugreen-web`。宿主机目录内也保留同版本代码副本；systemd 与容器交替运行时端口 18098 只能由一方占用。
+- **路径覆盖**：compose 支持 `HCG_DATA_DIR`、`HCG_PT_DIR`、`HCG_VIDEO_DIR`、`HCG_MUSIC_DIR`、`HCG_STUDY_DIR` 环境变量覆盖宿主机挂载路径（写在构建目录 `.env`），默认值见 `docker-compose.yml`；容器内挂载点固定为 `/media/{pt,video,music,study}`，与应用配置的 `JELLYFIN_PATH_MAP` 对应。
+- **字体与字幕**：镜像内置 `fonts-noto-cjk`，`fc-match :lang=zh-cn` 应为 Noto Sans CJK SC；如替换字体，重建镜像即可。
+
+**方式 B：systemd（保留的回退方案）**
+
+前置条件同 Docker 方式，但宿主机需自带 Python 3.11+ 与 QSV 版 `ffmpeg` / `ffprobe`（当前 NAS 上为 `ffmpeg 7.1.1-Jellyfin`）。后端是单进程 `http.server`，不依赖 nginx / gunicorn / 数据库。
+
+1. 代码文件位于 `/path/to/web-player/{media_server.py,index.html}`，与 `.env` 同目录。
+2. 建 systemd 单元 `/etc/systemd/system/ugreen-web.service`（服务名沿用历史标识）：
+   ```ini
+   [Unit]
+   Description=Home Cast Gateway (env-driven, 18098)
+   After=network-online.target
+
+   [Service]
+   Type=simple
+   WorkingDirectory=/path/to/web-player
+   ExecStart=/usr/bin/python3 /path/to/web-player/media_server.py
+   Restart=always
+   RestartSec=2
+   User=root
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+3. `systemctl daemon-reload && systemctl enable --now ugreen-web`，验证 `curl -s http://<NAS_IP>:18098/health`。
+4. 升级：备份后上传 `src/` 两个文件到 `/path/to/web-player/`，`systemctl restart ugreen-web` 并核验 `curl -s http://<NAS_IP>:18098/health`、`curl -s http://<NAS_IP>:18098/api/auth`。
+
+**配置示例**（Docker 与 systemd 共用 `/path/to/web-player/.env`，`chmod 600`，尖括号为占位符）：
+
+```env
+UPSTREAM_MODE=jellyfin
+JELLYFIN_BASE=http://127.0.0.1:8096
+JELLYFIN_API_KEY=<Jellyfin API Key>
+JELLYFIN_USER_ID=<Jellyfin 用户 ID>
+JELLYFIN_USERNAME=<Jellyfin 用户名>
+# Jellyfin 容器内路径 => 网关可读路径（容器部署对应 /media/* 挂载点）
+JELLYFIN_PATH_MAP=/pt/=>/media/pt/,/video/=>/media/video/,/music/=>/media/music/,/study/=>/media/study/
+HOST=0.0.0.0
+PORT=18098
+FFMPEG=/usr/bin/ffmpeg
+FFPROBE=/usr/bin/ffprobe
+WEB_PASSWORD=<Web 访问口令>
+VOICE_API_KEY=<语音桥 X-API-Key>
+UPSTREAM_PROGRESS_REPORT=0
+# 可选：STREAM_SIGN_TTL=43200
+# 可选：CAST_LINK_SIGN_TTL=7200
+```
+
+绿联回退：`UPSTREAM_MODE=ugreen` + `UGREEN_BASE` / `UGREEN_USER` / `UGREEN_PASS`。
+语音桥对接（可选）：在 HA 配置根 `xiaomi_voice_bridge_site.json` 写入 `{"tv_cast_base": "http://<NAS_IP>:18098", "tv_cast_api_key": "<VOICE_API_KEY>"}`，重启 HA。
+
+配置只在 NAS 的 `/path/to/web-player/.env`（`chmod 600`）：
+- **本项目独立鉴权**：`WEB_PASSWORD`（访问口令，空 = 不启用，仅内网测试；设置后全路由门禁 + HttpOnly Cookie + 流签名）、`VOICE_API_KEY`（语音桥/HA 程序调用 `/api/voice/cast`、`/api/dlna/control` 的 `X-API-Key`）、`PUBLIC_STREAM_BASE`（可选，公网流地址前缀）、`PUBLIC_HOSTS`（可选，额外公网主机名）、`STREAM_SIGN_TTL`（默认 12h，媒体流/电视投屏链接）、`CAST_LINK_SIGN_TTL`（默认 2h，公网分享链接，自动收敛不超过 `STREAM_SIGN_TTL`）、`AUTH_SECRET`（可选，留空由口令派生）
+- **上游 Jellyfin**：`UPSTREAM_MODE=jellyfin`、`JELLYFIN_BASE`、`JELLYFIN_API_KEY`、`JELLYFIN_USER_ID`、`JELLYFIN_USERNAME`、`JELLYFIN_PATH_MAP`（媒体路径映射，见下）
+- **上游绿联回退**：`UPSTREAM_MODE=ugreen`、`UGREEN_BASE`、`UGREEN_USER`、`UGREEN_PASS`
+- **进度**：`UPSTREAM_PROGRESS_REPORT`（默认 `0`，只记本地 `.play_progress.json`；设为 `1` 才回写上游，一般不要开）
+- **通用**：`HOST`、`PORT`、`FFMPEG`、`FFPROBE`、可选 `DLNA_STREAM_HOST`、`UGREEN_HTTPS_HOSTS`；容器部署通过环境变量 `ENV_FILE`（默认 `/data/.env`）与 `STATE_DIR`（默认 `/data`）定位配置和状态目录
+
+Jellyfin 容器内媒体路径到运行环境可读路径的映射由部署侧 `.env` 的 `JELLYFIN_PATH_MAP` 配置（用 `,` 分隔多组 `容器路径=>宿主机/容器可读路径`），供 ffmpeg 直读与字幕抽取；容器部署下与 `docker-compose.yml` 的 `/media/*` 挂载点对应，例如 `JELLYFIN_PATH_MAP=/pt/=>/media/pt/,/video/=>/media/video/,/music/=>/media/music/,/study/=>/media/study/`。`tools/nas.mjs` 通过 `NAS_ENV_FILE` 环境变量读取部署侧 NAS SSH 凭据（默认 `./deploy/nas.env`），仓库内不含任何地址、密码或密钥。
+
+## GitHub Actions 镜像构建
+
+`.github/workflows/docker.yml` 在 push 到 `main` / 推送 tag / 手动触发时构建并推送镜像到 GitHub Container Registry：
+- 镜像名：`ghcr.io/<owner>/home-cast-gateway`
+- 标签：分支名、tag、`sha-<短哈希>`，默认分支额外带 `latest`
+- PR 仅执行构建校验，不推送；使用仓库自带 `GITHUB_TOKEN`，不需要额外配置密钥
+- 在 NAS 上拉取公开镜像可用 `docker pull ghcr.io/<owner>/home-cast-gateway:latest`；若 GHCR 包为私有，先 `docker login ghcr.io` 或把包可见性设为 public
+
+## 鉴权与进度设计
+
+- **身份主体独立于媒体服务器**：`WEB_PASSWORD` 与 `VOICE_API_KEY` 只属于 18098，不复用 Jellyfin 登录，也不与绿联账号绑定。浏览器登录拿 HttpOnly Cookie；`<video>` 与 DLNA 电视无法带头，改用短时效 `exp/sig` 签名 URL（`st` 媒体令牌）；语音桥走 `X-API-Key`。
+- **签名范围与失效**：`exp/sig` 的 HMAC 覆盖「路径 + 规范化业务查询参数（`start`/`quality`/`atrack`/`sub` 等，排序后）+ 过期时间」，改片号或改档位都会失效；`AUTH_SECRET` 由 `WEB_PASSWORD` 派生，改口令即全部旧链接作废。电视/语音投屏链接用 `STREAM_SIGN_TTL`（默认 12h，覆盖长片与自动下一集），`/api/cast/link` 复制的公网分享链接用更短的 `CAST_LINK_SIGN_TTL`（默认 2h，可在 `.env` 调小，且会带上本地续播起点）。签名链接无法单条即时撤销；`st` 媒体令牌是会话级 12h bearer，仅用于同源页面的前端直链与整季 M3U。
+- **进度只记在本项目**：`.play_progress.json` 是唯一进度源（Web 播放经 `POST /api/play/progress` 写入、DLNA/语音投屏经 `progress_tick` 写入），`GET /api/play/progress` 供 Web 启动时合并，手机与电视共享同一份续播位置。默认 `UPSTREAM_PROGRESS_REPORT=0`，不调用绿联 `/Sessions/Playing/Progress`，也不写 Jellyfin `UserData`；Jellyfin 侧已有历史只读展示。
+- **NAS 流输出进度信号**（无需播放服务器回传，也无需 DLNA 渲染器返回进度）：
+  1. 原画直推 `/videos/{id}/stream.mp4`：从 HTTP `Range` 起点偏移与已发送字节数反推播放秒数，`delivered_end_byte` 衔接连续分段；
+  2. DLNA 转码 TS 流 `/dlna/{id}`：ffmpeg `-progress pipe:2` 输出 `out_time_us`（微秒），后台线程实时解析，墙钟估算兜底；`session_position()` 优先使用编码器实际输出时间戳；
+  3. ffmpeg 自然退出（`rc=0`）判定整集输出完毕，触发自动下一集。
+- **DLNA 不返回进度属预期**：暂停/继续只发 AVTransport `Pause`/`Play` 并同步流会话状态，不调用 `GetPositionInfo`；进度以 NAS 实际输出流为准，因此老电视/哑渲染器不上报位置也不影响续播与自动下一集。
+
+## 酒店 / 外网投屏方案（手机连酒店 Wi-Fi、电视连酒店网，NAS 在家）
+
+**链路分工**：手机/外部 App 只走**控制面**（在酒店局域网发现电视，用 DLNA SOAP 下发带签名的 URL）；**媒体字节走数据面**：酒店电视 ↔ 公网 DDNS ↔ 家庭 NAS 直连，**不经过手机中转**。URL 交给电视后手机可退出或关屏，播放继续。
+
+1. **网络前置**：18098 经 DDNS 暴露，建议 443 HTTPS 反代（`PUBLIC_STREAM_BASE=https://<ddns域名>`、`PUBLIC_HOSTS`、`UGREEN_HTTPS_HOSTS`），酒店 Wi-Fi 常拦截非标准端口。若酒店电视 DLNA 只支持 `http://` 流，可另开一个 HTTP 入口供电视拉流，靠 2h + HMAC 签名链接兜底。
+2. **手机选片**：手机连酒店 Wi-Fi 打开 18098 页面登录 → 选片、设档位/音轨/字幕 → 点「复制公网播放链接」，得到带 `exp/sig` 的 `/dlna/{id}?start=...&quality=...&atrack=...&sub=...` 或 `/videos/{id}/stream.mp4?exp/sig`，默认 2h 有效，且带上本地续播起点。
+3. **手机端投送壳选型**（页面自身不能直接投，原因见第 4 条）：
+   - **开源 Android**：**CastLab**（GPLv3，F-Droid，`app.fedilab.castlab`）或 **YAACC**（GPLv3，F-Droid，`de.yaacc`）。把签名链接通过系统分享发给 App，选中酒店电视即可；两者版本均持续维护（2026-12）。使用时确认关闭 App 的代理/中转选项、URL 原样下发（签名覆盖查询参数，任何改写都会 401）。
+   - **闭源 Android / iOS**：**Web Video Caster**（Android/iOS，支持 `wvc-x-callback://open?url=<编码后的流地址>` scheme 一键拉起）、BubbleUPnP（Android，播放列表「添加流 URL」）、LocalCast 等。
+   - **带笔记本**：桌面版 VLC「播放 → 渲染器」可发现 DLNA 电视并推送网络串流。注意 **VLC for Android 只有 Chromecast 投送入口，不能当 DLNA 发送端**；电视端装 VLC/Kodi 只是直接输入 URL 的播放器。
+   - **电视端能装 App**：Android TV 盒子 / Fire TV Stick 上装 Kodi 或 VLC，直接「打开网络串流」输入签名链接，手机只负责复制链接。
+4. **为什么 Web 页面不能替代发送 App**：浏览器无法发 SSDP UDP 多播发现电视；向电视内网 IP 发 SOAP 会受 CORS、HTTPS→HTTP 混合内容和 `SOAPACTION` 自定义头预检拦截；GENA 事件订阅需要自定义 `SUBSCRIBE` 方法；Chrome 的 Private Network Access 也限制公网页访问私网地址。PWA 不会多出这些权限，NAS 也不在酒店局域网、无法代发现电视。因此手机端只需要一个「有局域网组播 + 自定义 HTTP 头能力」的壳，UI 仍可由 18098 页面承担（后续可选：页面加 Web Share 按钮，把签名链接经系统分享面板交给上述 App）。
+5. **进度与控制**：进度照常由 NAS 输出流自记（`.play_progress.json`），下次手机打开页面可见续播点；暂停/继续/停播在手机 DLNA App 或电视端操作。服务端自动下一集依赖 NAS 向电视下发 SOAP，酒店链路下不可用，连续剧可把整季 M3U 链接交给 App 逐集推送。
+6. **限制**：酒店 Wi-Fi 若开启客户端隔离（AP isolation），手机与电视互相不可达，任何发送 App 都发现不了电视，需用随身路由器自建小局域网或改 HDMI 盒子；酒店电视常接入无互联网的 IPTV 专网，即使拿到公网链接也拉不到 NAS，同样需外接投屏器/盒子；家庭上行带宽与酒店 Wi-Fi 决定实际码率，建议选 720p/1080p 档位而非原画；签名链接 2h 过期后需重新复制。
+
+## 测试
+
+- 后端（在 NAS 独立端口 18099 + 假 SOAP，不碰线上 18098）：把 `src/media_server.py` 与测试文件传到 `/tmp/<name>/`，并放一份 `.env` 把 `HOST=127.0.0.1`、`PORT=18099`，再在 NAS 上 `NAS_SUDO=1 python3 /tmp/<name>/test_xxx.py`。脚本对应：`test_cast_pref_backend.py`、`test_webcast_stop.py`、`test_autonext_nas.py`、`test_autonext_direct_nas.py`。
+- 前端：`node tests/test_cast_pref_frontend.mjs`（本地 `src/index.html` + 拦截 API，无需 NAS）；`node tests/test_webcast_frontend.mjs`（默认取本机 `http://127.0.0.1:18098/index.html`，要测线上时用 `WEB_PLAYER_URL=http://<NAS_IP>:18098 node tests/test_webcast_frontend.mjs`）。
+- 跨项目契约：`python3 tests/test_voice_bridge_contract.py`（34 项，加载真实 `tv_player.py`）。
+- 签名与鉴权专项：`python3 tests/test_stream_sign.py`（自动在临时目录生成假 `.env`，纯离线验证 HMAC 覆盖路径/查询参数/过期时间、`CAST_LINK_SIGN_TTL`、401 门禁、登录 Cookie；设 `UGW_SIGN_HTTP=1` 可加跑本地 HTTP 端到端用例）。
+
+## 与语音桥的衔接契约
+
+`xiaomi_voice_bridge` 只做口令解析、HTTP 调用和 HA 事件，本服务负责搜索选片、DLNA 发现/控制、转码/字幕与进度。唯一衔接面是 `docs/api-contract.json`（v1.1：`/api/voice/cast`、`/api/dlna/control`、`xiaomi_voice_bridge_tv_result`、可选 `X-API-Key`；DLNA 控制不返回进度，进度由 NAS 流输出自记）。后端地址 `tv_cast_base` 与密钥 `tv_cast_api_key` 通过 HA 配置根私有文件 `xiaomi_voice_bridge_site.json` 注入，两边不共享代码或私有配置；上游从绿联换 Jellyfin 属本服务内部变更，契约不变则语音桥零改动。联合冒烟测试：`python3 tests/test_voice_bridge_contract.py`。
+
+## 隐私与配置约定
+
+- **仓库只放代码、测试与文档**：不含真实内网地址、DDNS 域名、媒体库账号/口令、API Key、Token、设备 ID 或私有配置文件；示例统一用 `<NAS_IP>`、`<媒体库账号>`、`<媒体库口令>`、`<用户A>` 等占位符，测试夹具使用回环地址 `127.0.0.1` 与 RFC 5737 文档保留地址 `192.0.2.x`。
+- **配置只在部署侧**：媒体服务的账号/口令/密钥存于 NAS `/path/to/web-player/.env`（`chmod 600`），语音桥站点配置存于 HA 配置根 `xiaomi_voice_bridge_site.json`。这些路径及 `snapshots/`、`.voice_bindings.json`、`.play_progress.json`、`*.bak*` 均已加入 `.gitignore`，不入库、不推送。
+- **后端无默认凭据**：`UGREEN_USER`、`UGREEN_PASS`、`UGREEN_HTTPS_HOSTS` 默认均为空，缺少配置时明确失败，不回退到任何真实账号或域名；`DLNA_STREAM_HOST` 未设时按默认路由自动探测本机 LAN IP，不硬编码站点网段。
+- **同步与推送边界**：从线上回写只同步代码与服务声明，不反向同步线上配置、快照或运行产物；提交与推送前先自检内网 IP、域名、账号、口令、Key，确认无真实部署信息。
+
+## 注意事项
+
+- 投屏设置（是否转码/档位/音轨/字幕）统一由 Web 端 `castPref` 决定；语音/音响推送没有设置入口，走服务端默认（1080p 转码 + 第 1 音轨 AAC + 自动烧录中文文本字幕）。
+- 局域网投屏为 DLNA 拉流模式：电视直连 NAS 拉流，不经过手机中转；要求 NAS 与电视在同一可互通局域网。外网场景见上节「酒店 / 外网投屏方案」。
+- `tools/ugreen_admin_write_probe.mjs` 会向绿联写入测试播放记录并在结束时清理，属于一次性调研脚本，日常勿跑。
+- 公网通过 DDNS 暴露时，建议套 HTTPS 反代让 Cookie 带 `Secure`；不要以明文 HTTP 长期暴露。

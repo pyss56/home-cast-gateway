@@ -1,0 +1,3753 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""绿联影库 Web 播放器 — env 驱动的独立端口后端（单进程）
+
+一个进程同时提供：
+  - 静态首页 / 与 /index.html
+  - GET /api/config          前端零凭据初始化（返回 userId / serverName）
+  - GET /health              健康检查
+  - Emby API 代理 (/*)       后端用 .env 账号自动登录、缓存 token、401 自动重登，注入鉴权头
+  - 媒体流代理 (/videos/*)   透传 Range / 206，供「原画直连」拖动与 VLC 直链
+  - N100 QSV 转码 (/transcode/{Id}?quality=audio|high|mid|low&start=秒)
+      按场景拆分：audio=仅转音频（视频流 copy 无损 + AAC）；high/mid/low=视频转码 H.264/AAC，
+      按源分辨率等比缩到 1080p/720p/480p 上限（QSV 硬解 → scale_qsv 缩放+转 8bit nv12 → h264_qsv）
+      直连 9443，ffmpeg → fragmented MP4
+  - 投屏 (POST /api/dlna/play)：参数由 Web 端统一设置提供
+      mode=direct|audio|high|mid|low、audioTrack=0..N、subtitleMode=off|auto|track、
+      subtitleTrack=0..N；自动下一集继承同一组设置。
+  - 语音投屏 (POST /api/voice/cast) + DLNA 控制 (POST /api/dlna/control)
+      供 Home Assistant 语音桥调用：音响推送无 Web 设置入口，沿用服务端默认策略
+      （转码 1080p 上限 + 第 1 条音轨转 AAC + 自动烧录中文文本字幕；口令含「原画/直推」则不转码）。
+  - GET /api/tracks?id=...    列出音轨/内封字幕轨，供 Web 端设置选择
+
+账号密码只留在 NAS 的 .env 中，不下发到浏览器；直链亦不再携带 api_key。
+"""
+import http.server, socketserver, subprocess, re, sys, time, os, json, ssl
+import urllib.request, urllib.parse, urllib.error
+import socket, xml.etree.ElementTree as ET, threading
+import hashlib, hmac, base64
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_env(path):
+    d = {}
+    try:
+        with open(path, encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith('#') or '=' not in line:
+                    continue
+                k, v = line.split('=', 1)
+                d[k.strip()] = v.strip().strip('"').strip("'")
+    except FileNotFoundError:
+        pass
+    return d
+
+
+# 配置默认读脚本同目录 .env；容器部署可用 ENV_FILE 指向挂载的配置文件。
+ENV_FILE = os.environ.get('ENV_FILE') or os.path.join(BASE_DIR, '.env')
+ENV = load_env(ENV_FILE)
+# 上游底座：jellyfin（推荐，自带用户/进度/转码）或 ugreen（绿联 Emby 兼容层，回退）
+UPSTREAM_MODE = ENV.get('UPSTREAM_MODE', 'ugreen').strip().lower()
+IS_JELLYFIN = UPSTREAM_MODE == 'jellyfin'
+UPSTREAM = (ENV.get('JELLYFIN_BASE') if IS_JELLYFIN
+            else ENV.get('UGREEN_BASE') or '').rstrip('/')
+if IS_JELLYFIN and not UPSTREAM:
+    UPSTREAM = 'http://127.0.0.1:8096'
+USER = ENV.get('JELLYFIN_USERNAME', '') if IS_JELLYFIN else ENV.get('UGREEN_USER', '')
+PASS = ENV.get('UGREEN_PASS', '')
+API_KEY = ENV.get('JELLYFIN_API_KEY', '').strip() if IS_JELLYFIN else ''
+JF_USER_ID = ENV.get('JELLYFIN_USER_ID', '').strip() if IS_JELLYFIN else ''
+# Jellyfin 容器内媒体路径 -> 运行环境可读路径（供本机 ffmpeg / 字幕抽取直读）。
+# 具体映射由部署侧 .env 的 JELLYFIN_PATH_MAP 提供，例如
+#   JELLYFIN_PATH_MAP=/pt/=>/media/pt/,/video/=>/media/video/
+JF_PATH_MAP = {}
+for _pair in ENV.get('JELLYFIN_PATH_MAP', '').split(','):
+    if '=>' in _pair:
+        _k, _v = _pair.split('=>', 1)
+        JF_PATH_MAP[_k.strip().rstrip('/') + '/'] = _v.strip().rstrip('/') + '/'
+HOST = ENV.get('HOST', '0.0.0.0')
+PORT = int(ENV.get('PORT', '18098'))
+FFMPEG = ENV.get('FFMPEG', '/usr/bin/ffmpeg')
+# 经 HTTPS 反代/WAF 访问的域名（逗号分隔，不含端口）：后端据此生成 https 直链
+HTTPS_HOSTS = set(h.strip().lower() for h in
+                  ENV.get('UGREEN_HTTPS_HOSTS', '').split(',') if h.strip())
+INDEX = os.path.join(BASE_DIR, 'index.html')
+# 运行状态（进度/语音绑定/字幕缓存/日志）默认写脚本同目录；容器部署可用 STATE_DIR 指向挂载卷。
+STATE_DIR = os.environ.get('STATE_DIR') or ENV.get('STATE_DIR', '').strip() or BASE_DIR
+try:
+    os.makedirs(STATE_DIR, exist_ok=True)
+except Exception:
+    pass
+LOG_PATH = os.path.join(STATE_DIR, 'access.log')
+SUB_CACHE = os.path.join(STATE_DIR, '.subcache')
+FFPROBE = ENV.get('FFPROBE', '/usr/bin/ffprobe')
+DLNA_MAX_HEIGHT = int(ENV.get('DLNA_MAX_HEIGHT', '1080'))
+DLNA_RESUME = {}          # (client_ip, item) -> {'offset','start_ts','end_ts'}，电视重连自动续播
+DLNA_RESUME_LOCK = threading.Lock()
+SSL_CTX = ssl._create_unverified_context()  # 绿联 9443 自签证书
+
+# DLNA 投屏：电视与 NAS 同局域网，直连 NAS 的 LAN IP + 本端口
+DLNA_HOST = ENV.get('DLNA_STREAM_HOST', '').strip()
+if not DLNA_HOST:
+    try:
+        _s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        _s.connect(('8.8.8.8', 80))
+        DLNA_HOST = _s.getsockname()[0]
+        _s.close()
+    except Exception:
+        DLNA_HOST = '127.0.0.1'
+DLNA_STREAM_BASE = 'http://%s:%d' % (DLNA_HOST, PORT)
+# 语音投屏默认电视（可选）：填设备名子串；留空则自动在发现结果里挑电视类设备
+DLNA_DEVICE = ENV.get('DLNA_DEVICE', '').strip()
+
+# ---- 公网访问 / 鉴权（DDNS 映射后必须开启） ---------------------------------
+# WEB_PASSWORD 为空 = 不启用鉴权（仅内网/测试）；设置后页面接口与流地址都要登录或签名。
+WEB_PASSWORD = ENV.get('WEB_PASSWORD', '').strip()
+# 公网流地址前缀，如 http://<ddns域名>:18098（电视/手机 DLNA App 直连拉流用）。
+# 留空时外部请求按请求的 Host 与协议自动推导（例如 https://<域名>）。
+PUBLIC_STREAM_BASE = ENV.get('PUBLIC_STREAM_BASE', '').strip().rstrip('/')
+# 语音桥 / HA 等程序调用 /api/voice/cast、/api/dlna/control 用的静态 Key（请求头 X-API-Key）
+VOICE_API_KEY = ENV.get('VOICE_API_KEY', '').strip()
+# 播放进度只记在本项目（.play_progress.json），不回写绿联/Jellyfin；
+# 若确需回写上游，可显式设置 UPSTREAM_PROGRESS_REPORT=1（默认关闭）。
+UPSTREAM_PROGRESS_REPORT = ENV.get('UPSTREAM_PROGRESS_REPORT', '0').strip().lower() in ('1', 'true', 'yes', 'on')
+# 媒体流签名地址有效期（秒），默认 12 小时，覆盖一部长片 + 自动下一集
+try:
+    STREAM_SIGN_TTL = int(ENV.get('STREAM_SIGN_TTL', str(12 * 3600)) or 12 * 3600)
+except Exception:
+    STREAM_SIGN_TTL = 12 * 3600
+# /api/cast/link 生成的公网分享链接独立有效期（秒），默认 2 小时，不超过媒体流上限
+try:
+    CAST_LINK_SIGN_TTL = int(ENV.get('CAST_LINK_SIGN_TTL', str(2 * 3600)) or 2 * 3600)
+except Exception:
+    CAST_LINK_SIGN_TTL = 2 * 3600
+if CAST_LINK_SIGN_TTL > STREAM_SIGN_TTL:
+    CAST_LINK_SIGN_TTL = STREAM_SIGN_TTL
+AUTH_SECRET = ENV.get('AUTH_SECRET', '').strip() or (
+    hashlib.sha256(('ugw-session-secret:' + WEB_PASSWORD).encode('utf-8')).hexdigest()
+    if WEB_PASSWORD else '')
+SESSION_TTL = 30 * 86400
+
+# 额外可识别的公网主机名（逗号分隔）；PUBLIC_STREAM_BASE 的主机名自动加入
+PUBLIC_HOSTS = set()
+if PUBLIC_STREAM_BASE:
+    try:
+        _pub_host = (urllib.parse.urlparse(PUBLIC_STREAM_BASE).hostname or '').strip().lower()
+        if _pub_host:
+            PUBLIC_HOSTS.add(_pub_host)
+    except Exception:
+        pass
+for _h in ENV.get('PUBLIC_HOSTS', '').split(','):
+    if _h.strip():
+        PUBLIC_HOSTS.add(_h.strip().lower())
+# 需要「登录/签名/媒体令牌」才能访问的流入口（电视与外部播放器没有 Cookie，走签名）
+STREAM_SIGN_PATHS = re.compile(r'^/(?:dlna/|[Vv]ideos/|api/season/)')
+_STREAM_QUERY_DROP = ('exp', 'sig', 'st')
+
+
+def auth_enabled():
+    return bool(WEB_PASSWORD and AUTH_SECRET)
+
+
+def _b64u(raw):
+    return base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
+
+
+def make_session_token(ttl=SESSION_TTL):
+    exp = int(time.time()) + int(ttl)
+    sig = _b64u(hmac.new(AUTH_SECRET.encode('utf-8'), ('sess:%d' % exp).encode(), hashlib.sha256).digest())
+    return '%d.%s' % (exp, sig)
+
+
+def verify_session_token(tok):
+    if not auth_enabled() or not tok:
+        return False
+    try:
+        exp_s, sig = str(tok).split('.', 1)
+        exp = int(exp_s)
+    except Exception:
+        return False
+    if exp < int(time.time()):
+        return False
+    good = _b64u(hmac.new(AUTH_SECRET.encode('utf-8'), ('sess:%d' % exp).encode(), hashlib.sha256).digest())
+    return hmac.compare_digest(good, sig)
+
+
+def _canonical_stream_query(qs):
+    """规范化业务查询参数（排序、排除本服务鉴权参数），供签名与验签共用。"""
+    if isinstance(qs, str):
+        qs = urllib.parse.parse_qs(qs, keep_blank_values=True)
+    parts = []
+    for k in sorted((qs or {}).keys()):
+        if k in _STREAM_QUERY_DROP:
+            continue
+        vals = qs[k] if isinstance(qs[k], (list, tuple)) else [qs[k]]
+        for v in sorted(str(x) for x in vals):
+            parts.append('%s=%s' % (k, v))
+    return '&'.join(parts)
+
+
+def _stream_sig(path, canon, exp):
+    payload = 'stream:%s:%s:%d' % (path, canon, exp)
+    return _b64u(hmac.new(AUTH_SECRET.encode('utf-8'),
+                          payload.encode('utf-8'), hashlib.sha256).digest())
+
+
+def sign_stream_query(path, extra_query='', ttl=None):
+    """返回附加到流地址的 exp/sig 查询串；HMAC 覆盖路径 + 规范化查询参数 + 过期时间。"""
+    if not auth_enabled():
+        return ''
+    exp = int(time.time()) + int(STREAM_SIGN_TTL if ttl is None else ttl)
+    sig = _stream_sig(path, _canonical_stream_query(extra_query), exp)
+    return 'exp=%d&sig=%s' % (exp, sig)
+
+
+def verify_stream_sig(path, qs):
+    if not auth_enabled():
+        return True
+    exp_s = (qs.get('exp') or [''])[0]
+    sig = (qs.get('sig') or [''])[0]
+    try:
+        exp = int(exp_s)
+    except Exception:
+        return False
+    if exp < int(time.time()):
+        return False
+    good = _stream_sig(path, _canonical_stream_query(qs), exp)
+    return hmac.compare_digest(good, sig)
+
+
+def signed_stream_url(base, path, extra_query='', ttl=None):
+    """拼出带签名（启用鉴权时）的完整电视/外部播放地址；查询参数一并受签名保护。"""
+    qs = sign_stream_query(path, extra_query, ttl)
+    if extra_query and qs:
+        qs = extra_query + '&' + qs
+    elif extra_query:
+        qs = extra_query
+    return base.rstrip('/') + path + ('?' + qs if qs else '')
+
+
+def strip_stream_auth_query(query):
+    """从转发给上游的查询串里去掉本服务自己的鉴权参数（exp/sig/st）。"""
+    if not query or not any(('&' + query).find('&' + k + '=') >= 0 for k in _STREAM_QUERY_DROP):
+        return query
+    keep = []
+    for part in query.split('&'):
+        if not part:
+            continue
+        k = part.split('=', 1)[0]
+        if k in _STREAM_QUERY_DROP:
+            continue
+        keep.append(part)
+    return '&'.join(keep)
+
+
+def is_private_ip(ip):
+    ip = str(ip or '')
+    return (ip.startswith('10.') or ip.startswith('127.') or ip.startswith('192.168.')
+            or re.match(r'^172\.(1[6-9]|2\d|3[01])\.', ip) is not None
+            or ip.startswith('::1') or ip.startswith('169.254.'))
+
+
+_LOGIN_FAILS = {}
+_LOGIN_LOCK = threading.Lock()
+
+
+TOKEN = ''
+USER_ID = ''
+SERVER_NAME = ''
+
+MEDIA_STREAM_DEFAULTS = {
+    'IsInterlaced': False,
+    'IsDefault': False,
+    'IsForced': False,
+    'IsExternal': False,
+    'IsTextSubtitleStream': False,
+    'SupportsExternalStream': False,
+}
+TEXT_SUB_CODECS = ('srt', 'subrip', 'ass', 'ssa', 'vtt', 'webvtt', 'smi', 'sami',
+                   'microdvd', 'subviewer', 'mpl2', 'pjs', 'realtext', 'mov_text', 'text')
+
+
+def access_log(client, method, path, status, note=''):
+    """轻量访问日志：只记路径不含 query / token，用于排查第三方客户端请求。"""
+    try:
+        line = '%s %s %s %s -> %s%s\n' % (
+            time.strftime('%m-%d %H:%M:%S'), client or '-', method, path, status,
+            (' | ' + note) if note else '')
+        with open(LOG_PATH, 'a', encoding='utf-8') as f:
+            f.write(line)
+    except Exception:
+        pass
+
+
+def _norm_stream(st):
+    """补齐绿联缺失、但标准 Emby 客户端（如 Yamby）反序列化必填的字段。"""
+    if not isinstance(st, dict):
+        return st
+    for k, v in MEDIA_STREAM_DEFAULTS.items():
+        if st.get(k) is None:
+            st[k] = v
+    if str(st.get('Type', '')).lower() == 'subtitle':
+        codec = str(st.get('Codec', '')).lower()
+        st['IsTextSubtitleStream'] = codec in TEXT_SUB_CODECS
+    return st
+
+
+def _rewrite_url(s, host, scheme='http'):
+    """把上游返回的 127.0.0.1:9443/emby 地址改写成客户端当前可达的后端地址。"""
+    if not isinstance(s, str) or not host:
+        return s
+    prefixes = [UPSTREAM,
+                'https://127.0.0.1:9443/emby', 'http://127.0.0.1:9443/emby',
+                'https://localhost:9443/emby', 'http://localhost:9443/emby']
+    if IS_JELLYFIN:
+        prefixes += ['http://127.0.0.1:8096', 'http://localhost:8096']
+    for pre in prefixes:
+        if s.startswith(pre):
+            return scheme + '://' + host + s[len(pre):]
+    if s.startswith('/emby/'):
+        return scheme + '://' + host + s[5:]
+    return s
+
+
+def normalize_payload(obj, host, scheme='http'):
+    """递归规范化 Emby JSON：媒体流字段补全 + URL 改写。"""
+    def fix_source(ms):
+        if not isinstance(ms, dict):
+            return
+        sid = str(ms.get('Id') or '')
+        direct = ('%s://%s/videos/%s/stream.mp4' %
+                  (scheme, host, urllib.parse.quote(sid, safe=''))) if sid else ''
+        p = ms.get('Path')
+        if isinstance(p, str) and p.startswith(('http://', 'https://')):
+            ms['Path'] = _rewrite_url(p, host, scheme)
+        d = ms.get('DirectStreamUrl')
+        if direct and (not d or any(x in str(d) for x in ('127.0.0.1', 'localhost'))):
+            ms['DirectStreamUrl'] = direct
+        elif isinstance(d, str):
+            ms['DirectStreamUrl'] = _rewrite_url(d, host, scheme)
+
+    def rec(node):
+        if isinstance(node, dict):
+            if isinstance(node.get('MediaSources'), list):
+                for ms in node['MediaSources']:
+                    fix_source(ms)
+            if isinstance(node.get('MediaStreams'), list):
+                for st in node['MediaStreams']:
+                    _norm_stream(st)
+            for k, v in list(node.items()):
+                if isinstance(v, str):
+                    node[k] = _rewrite_url(v, host, scheme)
+                elif isinstance(v, (dict, list)):
+                    rec(v)
+        elif isinstance(node, list):
+            for x in node:
+                rec(x)
+
+    rec(obj)
+    return obj
+
+
+def login():
+    global TOKEN, USER_ID, SERVER_NAME
+    if IS_JELLYFIN and API_KEY:
+        # Jellyfin 静态 API Key：直接作为 token，无需用户名密码登录
+        TOKEN = API_KEY
+        if JF_USER_ID:
+            USER_ID = JF_USER_ID
+        elif USER:
+            try:
+                req = urllib.request.Request(
+                    UPSTREAM + '/Users',
+                    headers={'Authorization': 'MediaBrowser Token="%s"' % TOKEN})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    for u in json.loads(r.read().decode('utf-8', 'ignore')):
+                        if str(u.get('Name') or '').lower() == USER.lower():
+                            USER_ID = str(u.get('Id') or '')
+                            break
+            except Exception as e:
+                sys.stderr.write('jellyfin user lookup failed: %s\n' % e)
+        try:
+            req2 = urllib.request.Request(UPSTREAM + '/System/Info/Public')
+            with urllib.request.urlopen(req2, timeout=10) as r:
+                SERVER_NAME = json.loads(r.read().decode('utf-8', 'ignore')).get('ServerName', '')
+        except Exception:
+            SERVER_NAME = ''
+        sys.stderr.write('[%s] jellyfin api key login ok user=%s server=%s\n' %
+                         (time.strftime('%H:%M:%S'), USER_ID, SERVER_NAME))
+        return TOKEN
+    url = UPSTREAM + '/Users/AuthenticateByName'
+    data = json.dumps({'Username': USER, 'Pw': PASS, 'Password': PASS}).encode()
+    req = urllib.request.Request(url, data=data,
+                                 headers={'Content-Type': 'application/json'}, method='POST')
+    with urllib.request.urlopen(req, context=SSL_CTX, timeout=20) as r:
+        a = json.loads(r.read().decode('utf-8', 'ignore'))
+    TOKEN = a['AccessToken']
+    USER_ID = (a.get('User') or {}).get('Id', '')
+    try:
+        req2 = urllib.request.Request(UPSTREAM + '/System/Info', headers={'X-Emby-Token': TOKEN})
+        with urllib.request.urlopen(req2, context=SSL_CTX, timeout=10) as r:
+            SERVER_NAME = json.loads(r.read().decode('utf-8', 'ignore')).get('ServerName', '')
+    except Exception:
+        SERVER_NAME = ''
+    sys.stderr.write('[%s] login ok user=%s server=%s\n' %
+                     (time.strftime('%H:%M:%S'), USER_ID, SERVER_NAME))
+    return TOKEN
+
+
+def ensure_token():
+    if not TOKEN:
+        login()
+    return TOKEN
+
+
+def upstream_request(path, method='GET', headers=None, data=None, retry=True,
+                     timeout=None, token=None, uid=None):
+    """向上游 9443 发请求，注入后端 token；401 时自动重登并重试一次。
+
+    token/uid 显式传入时按指定账号（语音绑定账号回写进度）请求，不在 401 时
+    自动重登——由调用方清缓存后自行重试，避免把别的账号 token 混用。
+    """
+    tok = token or ensure_token()
+    eff_uid = str(USER_ID if IS_JELLYFIN else (uid if uid is not None else USER_ID))
+    h = dict(headers or {})
+    h['X-Emby-Token'] = tok
+    # Jellyfin 12.x 校验 Authorization: MediaBrowser Token=...；绿联兼容层沿用 X-Emby-Token
+    if IS_JELLYFIN:
+        h['Authorization'] = 'MediaBrowser Token="%s"' % tok
+    h['X-Emby-Authorization'] = (
+        'MediaBrowser Client="UgreenWebPlayer", Device="WebBrowser", '
+        'DeviceId="ugreen-server", Version="1.0.0", UserId="%s", Token="%s"'
+        % (eff_uid, tok)
+    )
+    req = urllib.request.Request(UPSTREAM + path, data=data, headers=h, method=method)
+    try:
+        return urllib.request.urlopen(req, context=SSL_CTX, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        if e.code == 401 and retry and token is None and not (IS_JELLYFIN and API_KEY):
+            login()
+            return upstream_request(path, method, headers, data, retry=False,
+                                    timeout=timeout, token=token, uid=uid)
+        return e
+
+
+def upstream_json(path, timeout=10.0):
+    """GET 上游 JSON（带超时，语音链路不能无限等）。失败抛 RuntimeError。"""
+    r = upstream_request(path, 'GET', timeout=timeout)
+    try:
+        status = getattr(r, 'status', getattr(r, 'code', 502))
+        raw = r.read()
+        if status != 200:
+            raise RuntimeError('upstream HTTP %s' % status)
+        return json.loads(raw.decode('utf-8-sig', 'ignore'))
+    finally:
+        try:
+            r.close()
+        except Exception:
+            pass
+
+
+# ---------------- DLNA / UPnP AV 控制点 ----------------
+DLNA_MSEARCH = (
+    'M-SEARCH * HTTP/1.1\r\n'
+    'HOST: 239.255.255.250:1900\r\n'
+    'MAN: "ssdp:discover"\r\n'
+    'MX: 2\r\n'
+    'ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n'
+)
+
+
+def ssdp_discover(timeout=3.0):
+    """SSDP 多播发现局域网内 MediaRenderer，返回去重后的 LOCATION 列表。"""
+    locs = []
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.settimeout(1.0)
+        s.bind(('0.0.0.0', 0))
+        for _ in range(2):
+            try:
+                s.sendto(DLNA_MSEARCH.encode(), ('239.255.255.250', 1900))
+            except Exception:
+                pass
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                data, _addr = s.recvfrom(4096)
+                txt = data.decode('utf-8', 'ignore')
+                for line in txt.splitlines():
+                    if line.lower().startswith('location:'):
+                        u = line.split(':', 1)[1].strip()
+                        if u.startswith('http://') and u not in locs:
+                            locs.append(u)
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+        s.close()
+    except Exception as e:
+        sys.stderr.write('ssdp discover failed: %s\n' % e)
+    return locs
+
+
+def _xml_text(node, tag):
+    """在 ElementTree 节点下找本地标签名（忽略命名空间）的文本。"""
+    for el in node.iter():
+        if el.tag.rsplit('}', 1)[-1] == tag:
+            return (el.text or '').strip()
+    return ''
+
+
+def describe_renderer(location):
+    """拉取设备描述 XML，返回 friendlyName / UDN / AVTransport controlURL。"""
+    out = {'location': location}
+    try:
+        req = urllib.request.Request(location, headers={'User-Agent': 'UgreenWebPlayer/1.0'})
+        with urllib.request.urlopen(req, timeout=4) as r:
+            raw = r.read(2 * 1024 * 1024)
+        root = ET.fromstring(raw)
+        out['name'] = _xml_text(root, 'friendlyName') or '未知设备'
+        out['udn'] = _xml_text(root, 'UDN')
+        base = urllib.parse.urlparse(location)
+        origin = '%s://%s' % (base.scheme, base.netloc)
+        svcs = [el for el in root.iter() if el.tag.rsplit('}', 1)[-1] == 'service']
+        for sv in svcs:
+            stype = _xml_text(sv, 'serviceType')
+            ctrl = _xml_text(sv, 'controlURL')
+            if 'AVTransport' in stype and ctrl:
+                out['avTransportService'] = stype
+                out['controlURL'] = urllib.parse.urljoin(origin, ctrl)
+                break
+        # 没找到 AVTransport 就不是可用 Renderer
+        if not out.get('controlURL'):
+            return None
+        out['host'] = base.hostname
+    except Exception as e:
+        sys.stderr.write('describe renderer %s failed: %s\n' % (location, e))
+        return None
+    return out
+
+
+def dlna_discover():
+    """发现并描述所有可用 MediaRenderer。"""
+    devs = []
+    seen = set()
+    for loc in ssdp_discover():
+        d = describe_renderer(loc)
+        if d and d['udn'] not in seen:
+            seen.add(d['udn'])
+            devs.append(d)
+    return devs
+
+
+def soap_call(control_url, service_type, action, args_xml):
+    """向 UPnP 服务发 SOAP 控制请求。"""
+    body = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+        's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+        '<s:Body>'
+        '<u:%s xmlns:u="%s">%s</u:%s>'
+        '</s:Body></s:Envelope>'
+    ) % (action, service_type, args_xml, action)
+    req = urllib.request.Request(
+        control_url, data=body.encode('utf-8'), method='POST',
+        headers={
+            'Content-Type': 'text/xml; charset="utf-8"',
+            'SOAPAction': '"%s#%s"' % (service_type, action),
+            'User-Agent': 'UgreenWebPlayer/1.0',
+        })
+    with urllib.request.urlopen(req, timeout=8) as r:
+        return r.status, r.read().decode('utf-8', 'ignore')
+
+
+# ---------------- 语音投屏：片名/集数解析 + 搜索 + 设备选择 + 控制 ----------------
+
+class VoiceCastError(Exception):
+    """带 HTTP 状态与机器可读 code 的语音投屏错误（给 HA 语音桥直接展示）。"""
+    def __init__(self, status, message, code=''):
+        super(VoiceCastError, self).__init__(message)
+        self.status = status
+        self.code = code or ''
+
+
+# ---------------- 语音账号绑定 / 本地播放进度 / 绿联进度回写 ----------------
+BINDINGS_FILE = os.path.join(STATE_DIR, '.voice_bindings.json')
+PLAY_PROGRESS_FILE = os.path.join(STATE_DIR, '.play_progress.json')
+BINDINGS_LOCK = threading.Lock()
+ACCOUNT_TOKENS = {}        # uid -> {'token','username','ts'}，回写绿联用的非默认账号 token
+ACCOUNT_TOKENS_LOCK = threading.Lock()
+_HIST_CACHE = {}           # uid -> (ts, rows)，绿联 play_history 只读缓存
+_HIST_CACHE_LOCK = threading.Lock()
+_PROGRESS_LOCK = threading.Lock()
+_PROGRESS = None           # .play_progress.json 内存镜像 {'version':1,'records':{uid|item: {...}}}
+_CAST_CONTEXT = {}         # itemId -> 最近一次投屏上下文（uid/speaker/device/title/...）
+_CAST_CONTEXT_LOCK = threading.Lock()
+_LAST_CAST = {'item': '', 'ts': 0.0}   # 最近一次投屏（item/ts），防止旧流的自动下一集串台
+_WEB_CAST_NOTICE = {'seq': 0, 'ts': 0.0, 'item': '', 'uid': 0, 'source': '', 'device': ''}  # 投屏广播序号，Web 端据此停播
+_WEB_CAST_LOCK = threading.Lock()
+_DURATION_CACHE = {}       # itemId -> 秒
+_AUTO_NEXT = ENV.get('AUTO_NEXT', '1').strip().lower() not in ('0', 'false', 'no', 'off', '')
+_AUTO_NEXT_DELAY = float(ENV.get('AUTO_NEXT_DELAY', '3') or 3)   # 整集输出完后额外缓冲延迟（秒）
+_AUTO_NEXT_PENDING = {}    # key -> {'item','host','sess','ts'}，已播完等待自动续投下一集
+_AUTO_NEXT_LOCK = threading.Lock()
+_AUTO_NEXT_SEQ = [0]
+_DIRECT_SESSIONS = {}      # (client_ip, item) -> 原画直推会话（kind='direct'，结构同 DLNA 会话）
+_DIRECT_LOCK = threading.Lock()
+_DIRECT_PENDING = {}       # (device_host, item) -> ts；刚下发原画直推、等待电视来拉流（消除上下文写入竞态）
+
+
+def _atomic_write_json(path, obj, mode=0o600):
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+    try:
+        os.chmod(tmp, mode)
+    except Exception:
+        pass
+    os.replace(tmp, path)
+
+
+def _default_uid():
+    try:
+        return int(ENV.get('VOICE_DEFAULT_UID') or ('' if IS_JELLYFIN else USER_ID) or 91000)
+    except Exception:
+        return 91000
+
+
+def _is_default_uid(uid):
+    """Jellyfin 单账号模式下所有本地绑定 uid 都归到同一个 Jellyfin 账号。"""
+    if IS_JELLYFIN:
+        return True
+    try:
+        return bool(USER_ID) and int(uid) == int(USER_ID)
+    except Exception:
+        return False
+
+
+def _match_list(raw):
+    """绑定规则里的 match 支持字符串（逗号分隔）或列表。"""
+    if isinstance(raw, (list, tuple)):
+        vals = raw
+    else:
+        vals = str(raw or '').replace('，', ',').split(',')
+    return [str(x).strip() for x in vals if str(x).strip()]
+
+
+def load_bindings():
+    """读取 .voice_bindings.json（不存在则返回默认账号 + 空绑定）。"""
+    cfg = {'defaultUid': 0, 'bindings': []}
+    try:
+        with open(BINDINGS_FILE, encoding='utf-8') as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            cfg.update(raw)
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        sys.stderr.write('load bindings failed: %s\n' % e)
+    try:
+        du = int(cfg.get('defaultUid') or 0)
+    except Exception:
+        du = 0
+    cfg['defaultUid'] = du if du > 0 else _default_uid()
+    out = []
+    for b in cfg.get('bindings') or []:
+        if not isinstance(b, dict):
+            continue
+        matches = _match_list(b.get('match'))
+        try:
+            uid = int(b.get('uid') or 0)
+        except Exception:
+            uid = 0
+        if not matches or uid <= 0:
+            continue
+        nb = {'match': matches, 'uid': uid}
+        for k in ('label', 'username', 'password'):
+            if b.get(k):
+                nb[k] = str(b.get(k))
+        out.append(nb)
+    cfg['bindings'] = out
+    for k in ('defaultUsername', 'defaultPassword'):
+        if cfg.get(k):
+            cfg[k] = str(cfg.get(k))
+    return cfg
+
+
+def save_bindings(cfg):
+    with BINDINGS_LOCK:
+        _atomic_write_json(BINDINGS_FILE, cfg, 0o600)
+    with ACCOUNT_TOKENS_LOCK:
+        ACCOUNT_TOKENS.clear()
+
+
+def public_bindings(cfg):
+    """脱敏后的绑定配置（密码绝不下发；仅返回 hasPassword）。"""
+    return {
+        'defaultUid': int(cfg.get('defaultUid') or _default_uid()),
+        'defaultUsername': cfg.get('defaultUsername') or '',
+        'hasDefaultPassword': bool(cfg.get('defaultPassword')),
+        'bindings': [{
+            'match': list(b.get('match') or []),
+            'uid': int(b.get('uid') or 0),
+            'label': b.get('label') or '',
+            'username': b.get('username') or '',
+            'hasPassword': bool(b.get('password')),
+        } for b in (cfg.get('bindings') or [])],
+    }
+
+
+def match_binding(speaker=''):
+    """按触发音箱（HA 实体 id / 名称片段）匹配绑定账号；未命中回退默认账号。"""
+    cfg = load_bindings()
+    sp = str(speaker or '').strip()
+    default_uid = int(cfg.get('defaultUid') or _default_uid())
+    if sp:
+        m = re.match(r'^uid:(\d+)$', sp, re.I)
+        if m:
+            return {'uid': int(m.group(1)), 'source': 'explicit', 'matched': sp, 'label': 'explicit', 'binding': None}
+        spl = sp.lower()
+        for b in cfg['bindings']:
+            for pat in b['match']:
+                if pat.lower() == spl:
+                    return {'uid': int(b['uid']), 'source': 'binding', 'matched': pat,
+                            'label': b.get('label') or pat, 'binding': b}
+        best = None
+        for b in cfg['bindings']:
+            for pat in b['match']:
+                pl = pat.lower()
+                if pl and (pl in spl or spl in pl):
+                    if best is None or len(pl) > best[0]:
+                        best = (len(pl), b, pat)
+        if best:
+            b, pat = best[1], best[2]
+            return {'uid': int(b['uid']), 'source': 'binding', 'matched': pat,
+                    'label': b.get('label') or pat, 'binding': b}
+    return {'uid': default_uid, 'source': 'default', 'matched': '', 'label': '默认账号', 'binding': None}
+
+
+def _psql_rows(sql, timeout=6):
+    """只读查询绿联影视本机 PostgreSQL（video 库，5433）；供绑定账号播放记录使用。"""
+    cmd = ['su', 'postgres', '-s', '/bin/sh', '-c',
+           'psql -p 5433 -d video -At -F "|" -c "%s"' % sql.replace('"', '\\"')]
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or b'').decode('utf-8', 'ignore').strip()[:200])
+    out = []
+    for line in (r.stdout or b'').decode('utf-8', 'ignore').splitlines():
+        if line:
+            out.append(line.split('|'))
+    return out
+
+
+def load_account_history(uid, max_age=5.0):
+    """账号级播放历史（play_history）。返回 rows 列表；查询失败返回 None（区别于无记录 []）。"""
+    if IS_JELLYFIN:
+        # Jellyfin 的进度在 UserData 里，无需查绿联只读库
+        return []
+    try:
+        uid = int(uid)
+    except Exception:
+        return None
+    now = time.time()
+    with _HIST_CACHE_LOCK:
+        hit = _HIST_CACHE.get(uid)
+        if hit and now - hit[0] < max_age:
+            return hit[1]
+    sql = ('SELECT ug_video_info_id,file_id,current_play_time,last_access_time,'
+           'watch_status,progress FROM play_history WHERE uid=%d '
+           'ORDER BY last_access_time DESC LIMIT 500' % uid)
+    try:
+        raw = _psql_rows(sql)
+    except Exception as e:
+        sys.stderr.write('play_history query uid=%s failed: %s\n' % (uid, e))
+        return None
+    rows = []
+    for c in raw:
+        try:
+            rows.append({
+                'ug_video_info_id': int(c[0]),
+                'file_id': int(c[1] or 0),
+                'current_play_time': float(c[2] or 0),
+                'last_access_time': float(c[3] or 0),
+                'watch_status': int(c[4] or 0),
+                'progress': float(c[5] or 0),
+            })
+        except Exception:
+            continue
+    with _HIST_CACHE_LOCK:
+        _HIST_CACHE[uid] = (now, rows)
+    return rows
+
+
+def known_accounts():
+    if IS_JELLYFIN:
+        # 单账号模式下不做绿联账号绑定；多账号映射后续按 Jellyfin UserId 设计
+        return []
+    try:
+        rows = _psql_rows('SELECT uid,username,is_admin FROM user_info ORDER BY uid', timeout=4)
+        return [{'uid': int(c[0]), 'username': c[1], 'isAdmin': str(c[2]).lower() in ('t', 'true', '1')}
+                for c in rows if len(c) >= 3]
+    except Exception:
+        return []
+
+
+def _progress_load_locked():
+    global _PROGRESS
+    if _PROGRESS is None:
+        data = None
+        try:
+            with open(PLAY_PROGRESS_FILE, encoding='utf-8') as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            sys.stderr.write('load local progress failed: %s\n' % e)
+        if not isinstance(data, dict) or not isinstance(data.get('records'), dict):
+            data = {'version': 1, 'records': {}}
+        _PROGRESS = data
+    return _PROGRESS
+
+
+def save_local_progress(uid, item_id, position, duration=None, meta=None, played=None):
+    """记录本机 DLNA 投屏进度（绑定账号 + 条目维度），供断点续播/回写兜底。"""
+    try:
+        uid = int(uid)
+        pos = max(0.0, float(position))
+    except Exception:
+        return
+    item_id = str(item_id or '')
+    if not item_id:
+        return
+    now = time.time()
+    key = '%d|%s' % (uid, item_id)
+    with _PROGRESS_LOCK:
+        db = _progress_load_locked()
+        rec = db['records'].get(key)
+        if not isinstance(rec, dict):
+            rec = {'uid': uid, 'itemId': item_id}
+        rec['position'] = round(pos, 3)
+        rec['updatedAt'] = now
+        if duration is not None:
+            try:
+                d = float(duration)
+                if d > 0:
+                    rec['duration'] = round(d, 3)
+            except Exception:
+                pass
+        d = float(rec.get('duration') or 0)
+        if played is None:
+            played = bool(d > 0 and pos >= d * 0.95)
+        rec['played'] = bool(played)
+        for k in ('title', 'seriesName', 'season', 'episode', 'speaker', 'device', 'source'):
+            if meta and meta.get(k) not in (None, ''):
+                rec[k] = meta.get(k)
+        db['records'][key] = rec
+        if len(db['records']) > 800:
+            ordered = sorted(db['records'].items(), key=lambda kv: float(kv[1].get('updatedAt') or 0))
+            for k, _v in ordered[:len(ordered) - 800]:
+                db['records'].pop(k, None)
+        try:
+            _atomic_write_json(PLAY_PROGRESS_FILE, db, 0o600)
+        except Exception as e:
+            sys.stderr.write('save local progress failed: %s\n' % e)
+
+
+def list_local_progress(uid, item_id=None):
+    """读取某账号本地进度；返回记录副本列表（按 updatedAt 倒序）。"""
+    try:
+        uid = int(uid)
+    except Exception:
+        return []
+    with _PROGRESS_LOCK:
+        db = _progress_load_locked()
+        recs = [dict(v) for v in db['records'].values()
+                if isinstance(v, dict) and int(v.get('uid') or 0) == uid]
+    if item_id is not None:
+        recs = [r for r in recs if str(r.get('itemId')) == str(item_id)]
+    recs.sort(key=lambda r: float(r.get('updatedAt') or 0), reverse=True)
+    return recs
+
+
+def _local_progress_map(uid):
+    return {str(r.get('itemId')): r for r in list_local_progress(uid)}
+
+
+def _account_login(username, password):
+    body = json.dumps({'Username': username, 'Pw': password, 'Password': password}).encode('utf-8')
+    req = urllib.request.Request(UPSTREAM + '/Users/AuthenticateByName', data=body,
+                                 headers={'Content-Type': 'application/json'}, method='POST')
+    with urllib.request.urlopen(req, context=SSL_CTX, timeout=15) as r:
+        a = json.loads(r.read().decode('utf-8', 'ignore'))
+    tok = str(a.get('AccessToken') or '')
+    got_uid = str((a.get('User') or {}).get('Id') or '')
+    return tok, got_uid
+
+
+def _account_credentials(uid):
+    uid = int(uid)
+    if _is_default_uid(uid):
+        return {'type': 'default'}
+    cfg = load_bindings()
+    for b in cfg['bindings']:
+        if int(b.get('uid') or 0) == uid and b.get('username') and b.get('password'):
+            return {'type': 'binding', 'username': b['username'], 'password': b['password']}
+    if int(cfg.get('defaultUid') or 0) == uid and cfg.get('defaultUsername') and cfg.get('defaultPassword'):
+        return {'type': 'default-config', 'username': cfg['defaultUsername'],
+                'password': cfg['defaultPassword']}
+    return None
+
+
+def account_can_write(uid):
+    """该绑定账号能否回写绿联进度（默认账号或配置了账号密码）。"""
+    if IS_JELLYFIN:
+        return True
+    return _account_credentials(uid) is not None
+
+
+def account_token(uid):
+    """获取绑定账号的 token（默认账号用全局 token；其他账号用绑定里的用户名/密码登录并缓存）。"""
+    if IS_JELLYFIN:
+        return ensure_token()
+    try:
+        uid = int(uid)
+    except Exception:
+        return None
+    if _is_default_uid(uid):
+        return ensure_token()
+    now = time.time()
+    with ACCOUNT_TOKENS_LOCK:
+        hit = ACCOUNT_TOKENS.get(uid)
+        if hit and hit.get('token') and now - float(hit.get('ts') or 0) < 6 * 3600:
+            return hit['token']
+    creds = _account_credentials(uid)
+    if not creds or creds.get('type') == 'default':
+        return None
+    try:
+        tok, got = _account_login(creds['username'], creds['password'])
+    except Exception as e:
+        sys.stderr.write('account login uid=%s failed: %s\n' % (uid, e))
+        return None
+    if not tok:
+        return None
+    if got and int(got) != uid:
+        sys.stderr.write('account login uid=%s mismatch (got %s), skip writeback\n' % (uid, got))
+        return None
+    with ACCOUNT_TOKENS_LOCK:
+        ACCOUNT_TOKENS[uid] = {'token': tok, 'username': creds['username'], 'ts': time.time()}
+    return tok
+
+
+def _report_upstream_once(uid, token, item_id, position, paused):
+    ticks = int(max(0.0, float(position)) * 10000000)
+    if IS_JELLYFIN and USER_ID:
+        # 服务器级 API Key 的 /Sessions/Playing/Progress 归属匿名会话，不会更新用户进度；
+        # Jellyfin 管理员代写 UserData 才能把进度落到指定账号。
+        path = '/Users/%s/Items/%s/UserData' % (
+            urllib.parse.quote(str(USER_ID), safe=''),
+            urllib.parse.quote(str(item_id), safe=''))
+        payload = {'PlaybackPositionTicks': ticks, 'Played': False}
+    else:
+        path = '/Sessions/Playing/Progress'
+        payload = {
+            'ItemId': str(item_id),
+            'PositionTicks': ticks,
+            'IsPaused': bool(paused),
+            'EventName': 'timeupdate',
+        }
+    try:
+        r = upstream_request(path, 'POST',
+                             {'Content-Type': 'application/json'},
+                             json.dumps(payload).encode('utf-8'),
+                             retry=False, timeout=8, token=token, uid=uid)
+        status = getattr(r, 'status', getattr(r, 'code', 502))
+        try:
+            r.read()
+        except Exception:
+            pass
+        try:
+            r.close()
+        except Exception:
+            pass
+        return int(status), ''
+    except Exception as e:
+        return 0, str(e)[:160]
+
+
+def report_ugreen_progress(uid, item_id, position, paused=False):
+    """把 DLNA 投屏进度回写到绿联账号播放记录（/Sessions/Playing/Progress）。"""
+    try:
+        uid = int(uid)
+    except Exception:
+        return False, 'bad_uid'
+    tok = account_token(uid)
+    if not tok:
+        return False, 'no_credentials'
+    status, err = _report_upstream_once(uid, tok, item_id, position, paused)
+    if status == 401:
+        if _is_default_uid(uid):
+            try:
+                login()
+            except Exception as e:
+                sys.stderr.write('progress report relogin failed: %s\n' % e)
+        else:
+            with ACCOUNT_TOKENS_LOCK:
+                ACCOUNT_TOKENS.pop(uid, None)
+        tok = account_token(uid)
+        if tok:
+            status, err = _report_upstream_once(uid, tok, item_id, position, paused)
+    if status in (200, 204):
+        return True, 'ok'
+    return False, ('HTTP %s' % status if status else err)
+
+
+def spawn_progress_report(uid, item_id, position, paused=False):
+    def work():
+        ok, detail = report_ugreen_progress(uid, item_id, position, paused)
+        if not ok and detail != 'no_credentials':
+            sys.stderr.write('progress report uid=%s item=%s failed: %s\n' % (uid, item_id, detail))
+    threading.Thread(target=work, daemon=True).start()
+
+
+def remember_cast_context(item_id, ctx):
+    ctx = dict(ctx or {})
+    ctx['ts'] = time.time()
+    with _CAST_CONTEXT_LOCK:
+        _CAST_CONTEXT[str(item_id)] = ctx
+        _LAST_CAST['item'] = str(item_id)
+        _LAST_CAST['ts'] = ctx['ts']
+        with _WEB_CAST_LOCK:
+            _WEB_CAST_NOTICE['seq'] += 1
+            _WEB_CAST_NOTICE['ts'] = ctx['ts']
+            _WEB_CAST_NOTICE['item'] = str(item_id)
+            _WEB_CAST_NOTICE['uid'] = int(ctx.get('uid') or 0)
+            _WEB_CAST_NOTICE['source'] = str(ctx.get('source') or '')
+            _WEB_CAST_NOTICE['device'] = str(ctx.get('device') or '')
+        if len(_CAST_CONTEXT) > 100:
+            old = sorted(_CAST_CONTEXT.items(), key=lambda kv: float(kv[1].get('ts') or 0))
+            for k, _v in old[:len(old) - 100]:
+                _CAST_CONTEXT.pop(k, None)
+
+
+def get_cast_context(item_id):
+    with _CAST_CONTEXT_LOCK:
+        hit = _CAST_CONTEXT.get(str(item_id))
+        return dict(hit) if hit else {}
+
+
+def item_duration_seconds(item_id):
+    """条目时长（秒），用于进度上限/回写；查不到返回 0。"""
+    item_id = str(item_id or '')
+    if not item_id:
+        return 0
+    if item_id in _DURATION_CACHE:
+        return _DURATION_CACHE[item_id]
+    dur = 0
+    try:
+        obj = upstream_json('/Users/%s/Items/%s?Fields=RunTimeTicks' % (
+            urllib.parse.quote(str(USER_ID), safe=''), urllib.parse.quote(item_id, safe='')), timeout=8.0)
+        dur = int(int(obj.get('RunTimeTicks') or 0) // 10000000)
+    except Exception:
+        dur = 0
+    if dur > 0:
+        _DURATION_CACHE[item_id] = dur
+    return dur
+
+
+def session_position(cur, now=None):
+    """DLNA 流会话当前播放秒数：优先 ffmpeg -progress 输出时间戳，否则墙钟估算。"""
+    now = time.time() if now is None else float(now)
+    mp = cur.get('media_pos')
+    mpts = float(cur.get('media_pos_ts') or 0)
+    if mp is not None and now - mpts <= 30.0:
+        pos = float(mp) + float(cur.get('offset') or 0)
+    else:
+        ref = float(cur.get('paused_at') or now)
+        elapsed = max(0.0, ref - float(cur.get('start_ts') or now) - float(cur.get('paused_total') or 0))
+        pos = float(cur.get('offset') or 0) + elapsed
+    dur = float(cur.get('duration') or 0)
+    if dur > 0:
+        pos = min(pos, dur)
+    return max(0.0, pos)
+
+
+def progress_tick(cur, pos, paused=False, force_report=False, now=None):
+    """更新本地进度并按节流间隔回写绿联。cur 来自 DLNA_RESUME 条目。"""
+    now = time.time() if now is None else float(now)
+    uid = int(cur.get('uid') or 0)
+    item = cur.get('item')
+    if not uid or not item:
+        return
+    meta = cur.get('meta') or {}
+    save_local_progress(uid, item, pos, duration=cur.get('duration'), meta=meta)
+    if UPSTREAM_PROGRESS_REPORT and (force_report or now - float(cur.get('last_ug_ts') or 0) >= 9.0):
+        cur['last_ug_ts'] = now
+        spawn_progress_report(uid, item, pos, paused)
+
+
+def _sessions_for_host(host):
+    host = str(host or '')
+    if not host:
+        return []
+    out = [v for (cli, _item), v in list(DLNA_RESUME.items())
+           if cli == host and isinstance(v, dict) and not v.get('end_ts')]
+    with _DIRECT_LOCK:
+        out += [v for (cli, _item), v in list(_DIRECT_SESSIONS.items())
+                if cli == host and isinstance(v, dict) and not v.get('end_ts')]
+    return out
+
+
+def session_pause_host(host, now=None):
+    now = time.time() if now is None else float(now)
+    for cur in _sessions_for_host(host):
+        if cur.get('paused_at'):
+            continue
+        pos = session_position(cur, now)
+        cur['paused_at'] = now
+        cur['position'] = pos
+        progress_tick(cur, pos, paused=True, force_report=True, now=now)
+
+
+def session_resume_host(host, now=None):
+    now = time.time() if now is None else float(now)
+    for cur in _sessions_for_host(host):
+        pa = cur.get('paused_at')
+        if not pa:
+            continue
+        cur['paused_total'] = float(cur.get('paused_total') or 0) + max(0.0, now - float(pa))
+        cur['paused_at'] = None
+        pos = session_position(cur, now)
+        cur['position'] = pos
+        progress_tick(cur, pos, paused=False, force_report=False, now=now)
+
+
+def session_stop_host(host, now=None):
+    now = time.time() if now is None else float(now)
+    for cur in _sessions_for_host(host):
+        pos = session_position(cur, now)
+        cur['paused_at'] = now
+        cur['position'] = pos
+        cur['stopped'] = True
+        progress_tick(cur, pos, paused=True, force_report=True, now=now)
+    # 播完等待自动续投下一集期间若用户点停止，也一并取消
+    try:
+        with _AUTO_NEXT_LOCK:
+            for rec in _AUTO_NEXT_PENDING.values():
+                if not host or str(rec.get('host') or '') == str(host):
+                    rec['sess']['stopped'] = True
+    except Exception:
+        pass
+
+
+
+_CN_DIGITS = {'零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4,
+              '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+_CN_NUM_RE = r'[0-9零〇一二两三四五六七八九十百]+'
+_SEASON_Q_RE = re.compile(r'第\s*(' + _CN_NUM_RE + r')\s*季')
+_EPISODE_Q_RE = re.compile(
+    r'(?:第\s*(' + _CN_NUM_RE + r')\s*[集话回]'
+    r'|(?:EP|E)\s*0*(\d{1,4})(?!\d)'
+    r'|S\s*0*(\d{1,2})\s*E\s*0*(\d{1,3}))', re.I)
+
+
+def cn_number(text):
+    """中文/阿拉伯数字小整数解析（1-999，覆盖「十二」「二十三」「一百零二」等）。"""
+    s = str(text or '').strip()
+    if not s:
+        return 0
+    if s.isdigit():
+        return int(s)
+    total, cur = 0, 0
+    for ch in s:
+        if ch in _CN_DIGITS:
+            cur = _CN_DIGITS[ch]
+        elif ch == '十':
+            total += (cur or 1) * 10
+            cur = 0
+        elif ch == '百':
+            total += (cur or 1) * 100
+            cur = 0
+        else:
+            return 0
+    return total + cur
+
+
+def _title_key(s):
+    """片名归一：去「第 N 季/Season N」、空白与标点，便于中英文模糊比对。"""
+    s = str(s or '').lower()
+    s = re.sub(r'第\s*[0-9零〇一二两三四五六七八九十百]+\s*季', '', s)
+    s = re.sub(r'\bseason\s*\d+\b', '', s)
+    s = re.sub(r'[^0-9a-z\u4e00-\u9fff]+', '', s)
+    return s
+
+
+def parse_media_query(raw):
+    """从语音片名里解析 季/集 并清理口头词。返回 (clean_query, season_no, episode_no)。"""
+    text = str(raw or '').strip()
+    season, episode = 0, 0
+    m = _SEASON_Q_RE.search(text)
+    if m:
+        season = cn_number(m.group(1))
+        text = _SEASON_Q_RE.sub(' ', text, count=1)
+    m = _EPISODE_Q_RE.search(text)
+    if m:
+        if m.group(1):
+            episode = cn_number(m.group(1))
+        elif m.group(2):
+            episode = int(m.group(2))
+        elif m.group(4):
+            season = season or cn_number(m.group(3))
+            episode = int(m.group(4))
+        text = _EPISODE_Q_RE.sub(' ', text, count=1)
+    text = re.sub(r'^(?:请|帮我|帮忙|把|给我|我想|我要|想)+', '', text.strip())
+    text = re.sub(r'[，,。.!！?？吧呀啊哦呢]+$', '', text.strip())
+    text = re.sub(r'[《》「」“”"\']', '', text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text, season, episode
+
+
+def _episode_file_key(item_id):
+    """分集条目 id 约定 <seriesId>-episode-<fileId>；电影返回 None。"""
+    m = re.match(r'^(.+)-episode-(\d+)$', str(item_id or ''))
+    if not m:
+        return None
+    try:
+        return int(m.group(1)), int(m.group(2))
+    except Exception:
+        return None
+
+
+def _history_for_item(item, hist_rows):
+    """在账号的 play_history 行里找当前条目的最近记录。"""
+    iid = str(item.get('Id') or '')
+    epk = _episode_file_key(iid)
+    movie_id = None
+    if not epk:
+        try:
+            movie_id = int(iid)
+        except Exception:
+            movie_id = None
+    best = None
+    for r in hist_rows or []:
+        if epk:
+            if (r.get('ug_video_info_id') == epk[0] and int(r.get('file_id') or 0) == epk[1]) \
+                    or int(r.get('file_id') or 0) == epk[1]:
+                cand = r
+            else:
+                continue
+        elif movie_id is not None:
+            if int(r.get('ug_video_info_id') or 0) == movie_id:
+                cand = r
+            else:
+                continue
+        else:
+            continue
+        if best is None or float(cand.get('last_access_time') or 0) > float(best.get('last_access_time') or 0):
+            best = cand
+    return best
+
+
+def _item_progress_view(item, hist_rows, local_map, use_legacy_ud=False):
+    """条目在当前绑定账号下的进度：Jellyfin UserData / 绿联 play_history / 本地最新记录。"""
+    iid = str(item.get('Id') or '')
+    if IS_JELLYFIN:
+        ud = item.get('UserData') or {}
+        ticks = int(ud.get('PlaybackPositionTicks') or 0)
+        pos = ticks / 10000000.0 if ticks > 0 else 0.0
+        watched = bool(ud.get('Played'))
+        l = (local_map or {}).get(iid)
+        if l:
+            lts = float(l.get('updatedAt') or 0)
+            if lts > 1.0:
+                return {'pos': max(0.0, float(l.get('position') or 0)),
+                        'watched': bool(l.get('played')), 'ts': lts,
+                        'source': 'local', 'has': True}
+        return {'pos': pos, 'watched': watched, 'ts': 1.0 if (pos or watched) else 0.0,
+                'source': 'jellyfin', 'has': bool(pos or watched)}
+    h = _history_for_item(item, hist_rows) if hist_rows else None
+    pos, watched, ts, source, has = 0.0, False, 0.0, '', False
+    if h:
+        has = True
+        pos = float(h.get('current_play_time') or 0)
+        watched = bool(int(h.get('watch_status') or 0) == 2 or float(h.get('progress') or 0) >= 0.95)
+        ts = float(h.get('last_access_time') or 0)
+        source = 'ugreen'
+    if use_legacy_ud and not h:
+        ud = item.get('UserData') or {}
+        ticks = int(ud.get('PlaybackPositionTicks') or 0)
+        if ticks > 0 or ud.get('Played'):
+            has = True
+            pos = ticks / 10000000.0 if ticks > 0 else 0.0
+            watched = bool(ud.get('Played'))
+            ts = 1.0
+            source = 'ugreen'
+    l = (local_map or {}).get(iid)
+    if l:
+        lts = float(l.get('updatedAt') or 0)
+        if not has or lts > ts:
+            has = True
+            pos = float(l.get('position') or 0)
+            watched = bool(l.get('played'))
+            ts = lts
+            source = 'local'
+    return {'pos': max(0.0, pos), 'watched': bool(watched), 'ts': ts, 'source': source, 'has': has}
+
+
+def _episode_sort_key(ep):
+    return (int(ep.get('ParentIndexNumber') or 0),
+            int(ep.get('IndexNumber') or 0),
+            int(ep.get('_seriesOrder') or 0),
+            str(ep.get('Name') or ''))
+
+
+def resolve_voice_query(raw, uid=None, speaker=''):
+    """语音片名 → 可播放条目（按触发设备绑定的绿联账号播放记录续播；同名多季合并检索）。"""
+    clean, season, episode = parse_media_query(raw)
+    qkey = _title_key(clean)
+    if not qkey:
+        raise VoiceCastError(400, '没听清要播放的片名', 'bad_query')
+    global USER_ID
+    if not USER_ID:
+        ensure_token()
+    # 1) 说话设备 → 绿联账号绑定（未绑定回退默认账号 91000）
+    if uid is None:
+        bind = match_binding(speaker)
+        eff_uid = int(bind['uid'])
+    else:
+        eff_uid = int(uid)
+        bind = {'uid': eff_uid, 'source': 'explicit', 'matched': '', 'label': '', 'binding': None}
+    hist_rows = load_account_history(eff_uid)
+    use_legacy_ud = False
+    if hist_rows is None:
+        hist_rows = []
+        if _is_default_uid(eff_uid):
+            # 只读库不可用时默认账号仍可用上游 UserData 兜底
+            use_legacy_ud = True
+        else:
+            sys.stderr.write('voice cast: history unavailable uid=%s, continue without ugreen resume\n' % eff_uid)
+    local_map = _local_progress_map(eff_uid)
+    params = urllib.parse.urlencode({
+        'SearchTerm': clean,
+        'Recursive': 'true',
+        'IncludeItemTypes': 'Movie,Series,Episode',
+        'Limit': '12',
+        'Fields': 'ProductionYear,UserData,RunTimeTicks',
+    })
+    try:
+        data = upstream_json('/Users/%s/Items?%s' % (
+            urllib.parse.quote(str(USER_ID), safe=''), params), timeout=12.0)
+    except Exception as e:
+        raise VoiceCastError(502, '片库搜索失败：%s' % e, 'search_failed')
+    items = data.get('Items') or []
+    if season or episode:
+        # 指定了季/集：电影不可能满足，排除
+        items = [it for it in items if it.get('Type') in ('Series', 'Episode')]
+    ranked = []
+    for idx, it in enumerate(items):
+        typ = str(it.get('Type') or '')
+        if typ == 'Episode':
+            try:
+                if season and int(it.get('ParentIndexNumber') or 0) != season:
+                    continue
+                if episode and int(it.get('IndexNumber') or 0) != episode:
+                    continue
+            except Exception:
+                pass
+            nm = _title_key(it.get('SeriesName') or it.get('Name'))
+        else:
+            nm = _title_key(it.get('Name'))
+        if not nm:
+            continue
+        if nm == qkey:
+            score = 100
+        elif nm.startswith(qkey) or qkey.startswith(nm):
+            score = 80
+        elif qkey in nm or nm in qkey:
+            score = 60
+        else:
+            score = 20
+        if typ == 'Movie':
+            score += 4
+        elif typ == 'Series':
+            score += 2
+        else:
+            score -= 5
+        if season or episode:
+            score += 6 if typ == 'Series' else 0
+        ranked.append((score, -idx, it))
+    if not ranked:
+        raise VoiceCastError(404, '片库中没找到「%s」' % clean, 'not_found')
+    ranked.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    top = ranked[0][2]
+    typ = str(top.get('Type') or '')
+
+    if typ == 'Episode':
+        ep_name = str(top.get('Name') or '').strip()
+        s_no = int(top.get('ParentIndexNumber') or 0)
+        e_no = int(top.get('IndexNumber') or 0)
+        series_name = str(top.get('SeriesName') or '').strip()
+        pv = _item_progress_view(top, hist_rows, local_map, use_legacy_ud)
+        start = int(pv['pos']) if pv['has'] and not pv['watched'] and pv['pos'] > 0 else 0
+        label = series_name or ep_name
+        if s_no and not _SEASON_Q_RE.search(series_name):
+            label = '%s 第 %d 季' % (label, s_no)
+        display = '《%s》第 %d 集%s' % (label, e_no, ('「%s」' % ep_name) if ep_name else '')
+        return _voice_result(top, typ, ep_name, series_name, s_no, e_no, ep_name, display,
+                             uid=eff_uid, binding=bind, start_override=start,
+                             start_source=(pv['source'] if start > 0 else ''))
+
+    if typ == 'Movie':
+        name = str(top.get('Name') or '').strip()
+        pv = _item_progress_view(top, hist_rows, local_map, use_legacy_ud)
+        start = int(pv['pos']) if pv['has'] and not pv['watched'] and pv['pos'] > 0 else 0
+        return _voice_result(top, typ, name, '', 0, 0, '', '《%s》' % name,
+                             uid=eff_uid, binding=bind, start_override=start,
+                             start_source=(pv['source'] if start > 0 else ''))
+
+    # Series：同名多季可能是多个独立 Series 条目（如「现在就出发」有 4 个），全部合并检索分集
+    series_name_top = str(top.get('Name') or '').strip()
+    matched_series = []
+    seen_series = set()
+    for _score, _neg, it in ranked:
+        if str(it.get('Type') or '') != 'Series':
+            continue
+        if _title_key(it.get('Name')) != qkey:
+            continue
+        sid = str(it.get('Id') or '')
+        if sid in seen_series:
+            continue
+        seen_series.add(sid)
+        matched_series.append(it)
+    if not matched_series:
+        matched_series = [top]
+    matched_series = matched_series[:8]
+    all_eps = []
+    seen_eps = set()
+    last_err = None
+    for si, sit in enumerate(matched_series):
+        sid = str(sit.get('Id') or '')
+        try:
+            er = upstream_json('/Shows/%s/Episodes?%s' % (
+                urllib.parse.quote(sid, safe=''),
+                urllib.parse.urlencode({'UserId': str(USER_ID)})), timeout=12.0)
+        except Exception as e:
+            last_err = e
+            continue
+        for e in er.get('Items') or []:
+            eid = str(e.get('Id') or '')
+            if not eid or eid in seen_eps:
+                continue
+            seen_eps.add(eid)
+            e['_seriesOrder'] = si
+            e['_seriesId'] = sid
+            e['_baseSeriesName'] = str(sit.get('Name') or '').strip()
+            all_eps.append(e)
+    if not all_eps:
+        raise VoiceCastError(502 if last_err else 404,
+                             ('读取《%s》分集失败：%s' % (series_name_top, last_err))
+                             if last_err else ('《%s》没有可播放的分集' % series_name_top),
+                             'episodes_failed' if last_err else 'no_episodes')
+    cand = all_eps
+    if season:
+        cand = [e for e in all_eps if int(e.get('ParentIndexNumber') or 0) == season]
+        if not cand:
+            raise VoiceCastError(404, '《%s》没有第 %d 季' % (series_name_top, season), 'no_season')
+    if episode:
+        cand = [e for e in cand if int(e.get('IndexNumber') or 0) == episode]
+        if not cand:
+            raise VoiceCastError(404, '《%s》没有第 %d 集' % (series_name_top, episode), 'no_episode')
+    cand.sort(key=_episode_sort_key)
+    pv_map = {str(e.get('Id')): _item_progress_view(e, hist_rows, local_map, use_legacy_ud) for e in cand}
+
+    def make_ep_result(ep, start, src):
+        s_no = int(ep.get('ParentIndexNumber') or 0)
+        e_no = int(ep.get('IndexNumber') or 0)
+        ep_name = str(ep.get('Name') or '').strip()
+        series_name = str(ep.get('SeriesName') or ep.get('_baseSeriesName') or series_name_top).strip()
+        label = series_name
+        if s_no and not _SEASON_Q_RE.search(series_name):
+            label = '%s 第 %d 季' % (label, s_no)
+        display = '《%s》第 %d 集%s' % (label, e_no, ('「%s」' % ep_name) if ep_name else '')
+        return _voice_result(ep, 'Episode', ep_name, series_name, s_no, e_no, ep_name, display,
+                             uid=eff_uid, binding=bind, start_override=start, start_source=src)
+
+    chosen, start, src = None, 0, ''
+    if episode:
+        # 指定了集号：多个同名季都有这一集时优先最近有记录的
+        chosen = cand[0]
+        if len(cand) > 1:
+            chosen = max(cand, key=lambda e: pv_map[str(e.get('Id'))]['ts'])
+        pv = pv_map[str(chosen.get('Id'))]
+        if pv['has'] and not pv['watched'] and pv['pos'] > 0:
+            start = int(pv['pos'])
+            src = pv['source'] or 'ugreen'
+        else:
+            src = 'explicit'
+        return make_ep_result(chosen, start, src)
+
+    # 自动选集：最近未看完的条目续播 → 最近看完的下一集 → 第一部没看过的 → 第一集
+    observed = [(pv_map[str(e.get('Id'))]['ts'], idx, e) for idx, e in enumerate(cand)
+                if pv_map[str(e.get('Id'))]['has']
+                and (pv_map[str(e.get('Id'))]['pos'] > 0 or pv_map[str(e.get('Id'))]['watched'])]
+    if observed:
+        observed.sort(key=lambda t: (t[0], -t[1]), reverse=True)
+        _ts, idx, ep = observed[0]
+        pv = pv_map[str(ep.get('Id'))]
+        if not pv['watched'] and pv['pos'] > 0:
+            chosen, start, src = ep, int(pv['pos']), (pv['source'] or 'ugreen')
+        else:
+            for j in range(idx + 1, len(cand)):
+                if not pv_map[str(cand[j].get('Id'))]['watched']:
+                    chosen, start, src = cand[j], 0, 'next_after_finished'
+                    break
+            if chosen is None:
+                for e in cand:
+                    if not pv_map[str(e.get('Id'))]['watched']:
+                        chosen, start, src = e, 0, 'first_unwatched'
+                        break
+            if chosen is None:
+                chosen, start, src = cand[0], 0, 'all_watched'
+    if chosen is None:
+        for e in cand:
+            if not pv_map[str(e.get('Id'))]['watched']:
+                chosen, start, src = e, 0, 'first_unwatched'
+                break
+    if chosen is None:
+        chosen, start, src = cand[0], 0, 'first'
+    return make_ep_result(chosen, start, src)
+
+
+_UNSET = object()
+
+
+def _voice_result(item, typ, title, series_name, season, episode, ep_name, display,
+                  uid=None, binding=None, start_override=_UNSET, start_source=''):
+    """统一结果结构；start 由调用方按绑定账号进度给出，未给时回退条目自带 UserData。"""
+    if start_override is _UNSET:
+        ud = item.get('UserData') or {}
+        ticks = int(ud.get('PlaybackPositionTicks') or 0)
+        start = int(ticks // 10000000) if ticks > 0 and not ud.get('Played') else 0
+    else:
+        start = int(max(0.0, float(start_override or 0)))
+    dur = int(int(item.get('RunTimeTicks') or 0) // 10000000)
+    b = binding or {}
+    return {
+        'itemId': str(item.get('Id') or ''),
+        'type': typ,
+        'title': title or series_name or display,
+        'seriesName': series_name or '',
+        'season': season or 0,
+        'episode': episode or 0,
+        'episodeName': ep_name or '',
+        'display': display or title or '',
+        'start': start,
+        'startSource': start_source or '',
+        'duration': dur,
+        'uid': int(uid if uid is not None else _default_uid()),
+        'binding': {
+            'source': b.get('source') or 'default',
+            'matched': b.get('matched') or '',
+            'label': b.get('label') or '',
+        },
+        'writeback': account_can_write(uid if uid is not None else _default_uid()),
+    }
+
+
+def pick_dlna_device(want=''):
+    """从 SSDP 发现的 MediaRenderer 里选电视；want 只作设备名/主机/位置子串匹配（防 SSRF）。"""
+    devs = dlna_discover()
+    if not devs:
+        raise VoiceCastError(409, '没有发现可投屏的电视，请确认电视已开机并在同一局域网', 'no_device')
+    want = str(want or '').strip().lower()
+    if want:
+        for d in devs:
+            hay = ' '.join(str(d.get(k) or '').lower() for k in ('name', 'host', 'location'))
+            if want in hay:
+                return d
+        names = '、'.join(str(d.get('name') or d.get('host') or '?') for d in devs)
+        raise VoiceCastError(404, '没找到名为「%s」的投屏设备（发现：%s）' % (want, names), 'no_device_match')
+    if len(devs) == 1:
+        return devs[0]
+    pref = DLNA_DEVICE.lower()
+    if pref:
+        for d in devs:
+            if pref in str(d.get('name') or '').lower():
+                return d
+
+    def _score(d):
+        n = str(d.get('name') or '').lower()
+        s = 10
+        if any(k in n for k in ('电视', 'tv', '酷开', 'skyworth', '创维')):
+            s += 20
+        if '当贝' in n or 'dangbei' in n:
+            s -= 5
+        return s
+
+    return max(devs, key=_score)
+
+
+def _as_bool(value, default=True):
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ('0', 'false', 'no', 'off', '')
+    return bool(value)
+
+
+# 投屏/播放档位：direct=不转码原画直推；audio=仅转音频(视频 copy + AAC)；
+# high/mid/low=视频 QSV 转码 1080p/720p/480p 上限 + 音轨转 AAC + 可选字幕烧录。
+CAST_QUALITIES = ('audio', 'high', 'mid', 'low')
+CAST_MODES = ('direct',) + CAST_QUALITIES
+
+
+def normalize_cast_options(req):
+    """把 Web 端设置归一化为统一投屏参数；无设置入口（语音/音响推送）走服务端默认。
+
+    默认：mode='high'（转码 1080p 上限 + 第 1 条音轨转 AAC + 自动烧录中文文本字幕），
+    与历史 /api/voice/cast 行为完全一致；仅当调用方显式传 transcode=False 时走 direct。
+    """
+    req = req or {}
+    mode = str(req.get('mode') or '').strip().lower()
+    if mode not in CAST_MODES:
+        q = str(req.get('quality') or '').strip().lower()
+        if q in CAST_QUALITIES:
+            mode = q
+        elif 'transcode' in req:
+            mode = 'high' if _as_bool(req.get('transcode'), True) else 'direct'
+        else:
+            mode = 'high'
+    try:
+        atrack = int(req.get('audioTrack', req.get('atrack', 0)))
+    except Exception:
+        atrack = 0
+    atrack = max(0, min(atrack, 15))
+    try:
+        strack = int(req.get('subtitleTrack', req.get('subTrack', 0)))
+    except Exception:
+        strack = 0
+    strack = max(0, min(strack, 31))
+    sub = str(req.get('subtitleMode') or req.get('subMode') or '').strip().lower()
+    if sub not in ('off', 'auto', 'track'):
+        raw_sub = str(req.get('subtitle') or '').strip().lower()
+        if raw_sub == 'off':
+            sub = 'off'
+        elif raw_sub.startswith('track:'):
+            sub = 'track'
+            try:
+                strack = max(0, min(int(raw_sub.split(':', 1)[1]), 31))
+            except Exception:
+                strack = 0
+        else:
+            sub = 'auto'
+    return {
+        'mode': mode,
+        'transcode': mode != 'direct',
+        'quality': 'high' if mode == 'direct' else mode,
+        'audioTrack': atrack,
+        'subtitleMode': sub,
+        'subtitleTrack': strack,
+    }
+
+
+def cast_subtitle_required(opts):
+    """仅「视频转码（high/mid/low）」场景按 Web 端字幕设置烧录；
+    原画直推与仅转音频都不烧录字幕（视频流原样拷贝，无法合入 ASS）。"""
+    if opts.get('mode') not in ('high', 'mid', 'low'):
+        return False
+    return opts.get('subtitleMode') != 'off'
+
+
+def cast_stream_query(opts, start=0):
+    """生成 /dlna/{item} 的查询串（参数化档位/音轨/字幕）。"""
+    p = ['start=%d' % max(0, int(float(start or 0))),
+         'quality=%s' % opts.get('quality', 'high'),
+         'atrack=%d' % int(opts.get('audioTrack') or 0)]
+    if cast_subtitle_required(opts):
+        if opts.get('subtitleMode') == 'track':
+            p.append('sub=track:%d' % int(opts.get('subtitleTrack') or 0))
+        else:
+            p.append('sub=auto')
+    else:
+        p.append('sub=off')
+    return '&'.join(p)
+
+
+def build_dlna_ffmpeg_cmd(path, opts, start=0.0, atrack=0, ass=None, burn=False):
+    """按 Web 端设置生成电视 TS 流的 ffmpeg 命令（纯函数，便于离线验证）。"""
+    opts = normalize_cast_options(opts)
+    start = max(0.0, float(start or 0.0))
+    if opts['mode'] == 'audio':
+        # 仅转音频：视频流原样拷贝（画质无损），只把所选音轨转 AAC 128k 双声道
+        cmd = [FFMPEG, '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:2']
+        if start > 0:
+            cmd += ['-ss', '%.3f' % start]
+        cmd += ['-i', path, '-map', '0:v:0', '-map', '0:a:%d?' % atrack,
+                '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
+                '-f', 'mpegts', 'pipe:1']
+        return cmd
+    # 视频转码：QSV 硬解 → 按 Web 端档位缩放（1080p/720p/480p 上限）+ 转 8bit nv12，
+    # 否则 10bit HEVC 的 p010 QSV 帧会导致 h264_qsv 编码失败（0 字节）。
+    max_h = {'high': 1080, 'mid': 720, 'low': 480}.get(opts['quality'], DLNA_MAX_HEIGHT)
+    max_h = max_h if max_h > 0 else DLNA_MAX_HEIGHT
+    try:
+        sw, sh = probe_video_dims(path)
+        fit = fit_dims(sw, sh, max_h) if max_h else None
+    except Exception:
+        fit = None
+    scale = ('scale_qsv=w=%d:h=%d:format=nv12' % fit) if fit else 'scale_qsv=format=nv12'
+    cmd = [FFMPEG, '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:2',
+           '-hwaccel', 'qsv', '-hwaccel_output_format', 'qsv']
+    if start > 0:
+        cmd += ['-ss', '%.3f' % start]
+    cmd += ['-i', path, '-map', '0:v:0', '-map', '0:a:%d?' % atrack]
+    vf = []
+    if burn and ass:
+        # QSV 硬解 → GPU 缩放并转 8bit nv12 → 下载系统内存由 libass 烧录 → h264_qsv 编码
+        vf.append(scale)
+        vf.append('hwdownload,format=nv12')
+        if start > 0:
+            # 输入寻址后 PTS 从 0 起，补回偏移让 ASS 时间轴对齐，再归零输出
+            vf.append('setpts=PTS+%.3f/TB' % start)
+        vf.append('ass=%s' % ass)
+        if start > 0:
+            vf.append('setpts=PTS-STARTPTS')
+    else:
+        vf.append(scale)
+    cmd += ['-vf', ','.join(vf)]
+    cmd += [
+        '-c:v', 'h264_qsv', '-preset', 'veryfast',
+        '-global_quality', {'high': '23', 'mid': '25', 'low': '27'}.get(opts['quality'], '23'),
+        '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
+        '-f', 'mpegts', 'pipe:1',
+    ]
+    return cmd
+
+
+_DLNA_AVT_SVC = 'urn:schemas-upnp-org:service:AVTransport:1'
+
+
+def dlna_send_play(ctrl, svc, item, start=0, transcode=True, fallback_title='', opts=None, base=None):
+    """向指定渲染器下发 SetAVTransportURI + Play；Web 端设置与语音共用同一条投屏链路。
+
+    opts 来自 normalize_cast_options()（Web 端统一设置）；语音/音响推送无设置入口时由
+    transcode 参数派生默认档位，行为与历史一致。
+    """
+    ctrl = str(ctrl or '')
+    svc = str(svc or _DLNA_AVT_SVC)
+    opts = normalize_cast_options(opts if opts is not None else {'transcode': transcode})
+    transcode = bool(opts['transcode'])
+    base = (base or DLNA_STREAM_BASE).strip().rstrip('/')
+    qitem = urllib.parse.quote(str(item), safe='')
+    try:
+        start = max(0, int(float(start or 0)))
+    except Exception:
+        start = 0
+    if transcode:
+        stream_url = signed_stream_url(base, '/dlna/%s' % qitem, cast_stream_query(opts, start))
+        proto = 'http-get:*:video/mpeg:DLNA.ORG_PN=MPEG_TS_HD_NA;DLNA.ORG_OP=01;DLNA.ORG_CI=0'
+    else:
+        stream_url = signed_stream_url(base, '/videos/%s/stream.mp4' % qitem)
+        proto = 'http-get:*:video/x-matroska:DLNA.ORG_OP=01;DLNA.ORG_CI=0'
+    path, name = None, None
+    try:
+        path, name = item_file_path(item)
+    except Exception as e:
+        sys.stderr.write('dlna_send_play item path %s failed: %s\n' % (item, e))
+    title = name or fallback_title or str(item) or '视频'
+    meta = (
+        '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+        'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+        'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">'
+        '<item id="0" parentID="-1" restricted="1">'
+        '<dc:title>%s</dc:title>'
+        '<upnp:class>object.item.videoItem</upnp:class>'
+        '<res protocolInfo="%s">%s</res>'
+        '</item></DIDL-Lite>'
+    ) % (xml_escape(title), proto, xml_escape(stream_url))
+    # 仅当需要烧录字幕时预抽指定字幕轨，再让电视握手（与页面弹窗预抽同一机制，幂等）
+    sub_key = subtitle_track_key(opts)
+    if cast_subtitle_required(opts) and path and os.path.isfile(path):
+        try:
+            start_subtitle_job(item, path, sub_key)
+        except Exception as e:
+            sys.stderr.write('subtitle prewarm %s failed: %s\n' % (item, e))
+    if not transcode:
+        # 先登记「即将有原画直推过来」，电视可能在 remember_cast_context 之前就发 GET
+        try:
+            dhost = urllib.parse.urlparse(ctrl).hostname or ''
+            if dhost:
+                tnow = time.time()
+                with _DIRECT_LOCK:
+                    for k in [k for k, v in _DIRECT_PENDING.items() if tnow - float(v or 0) > 300]:
+                        _DIRECT_PENDING.pop(k, None)
+                    _DIRECT_PENDING[(dhost, str(item))] = tnow
+        except Exception as e:
+            sys.stderr.write('direct pending register %s failed: %s\n' % (item, e))
+    set_args = (
+        '<InstanceID>0</InstanceID>'
+        '<CurrentURI>%s</CurrentURI>'
+        '<CurrentURIMetaData>%s</CurrentURIMetaData>'
+    ) % (xml_escape(stream_url), xml_escape(meta))
+    soap_call(ctrl, svc, 'SetAVTransportURI', set_args)
+    soap_call(ctrl, svc, 'Play', '<InstanceID>0</InstanceID><Speed>1</Speed>')
+    return {
+        'url': stream_url,
+        'title': title,
+        'transcode': transcode,
+        'subtitle': (subtitle_state(item, sub_key)
+                     if cast_subtitle_required(opts) else 'off'),
+        'options': opts,
+        'base': base,
+    }
+
+
+# ---------------- 自动下一集（DLNA 整集播完后自动续投） ----------------
+
+def _episode_display(series_name, season, episode, ep_name, fallback=''):
+    label = str(series_name or fallback or '').strip()
+    if season and not _SEASON_Q_RE.search(label):
+        label = ('%s 第 %d 季' % (label, season)).strip()
+    return '《%s》第 %d 集%s' % (label, episode, ('「%s」' % ep_name) if ep_name else '')
+
+
+def next_episode_after(item_id):
+    """当前分集的下一集：同名多季合并后按（季, 集）排序取紧随其后的一集。
+
+    支持同名多季拆成多个 Series（如「现在就出发」S1..S4 = 2223/2224/2222/2483）；
+    电影或已是最后一集返回 None。只读上游查询，不改任何数据。
+    """
+    item_id = str(item_id or '')
+    if not item_id:
+        return None
+    if not USER_ID:
+        try:
+            ensure_token()
+        except Exception as e:
+            sys.stderr.write('auto-next login failed: %s\n' % e)
+            return None
+    try:
+        cur = upstream_json('/Users/%s/Items/%s' % (
+            urllib.parse.quote(str(USER_ID), safe=''),
+            urllib.parse.quote(item_id, safe='')), timeout=8.0)
+    except Exception as e:
+        sys.stderr.write('auto-next detail %s failed: %s\n' % (item_id, e))
+        return None
+    series_id = str(cur.get('SeriesId') or '')
+    if not series_id and '-episode-' in item_id:
+        series_id = item_id.split('-episode-', 1)[0]
+    if str(cur.get('Type') or '') != 'Episode' and not series_id:
+        return None
+    if not series_id:
+        return None
+
+    def _fetch_group(sid, order):
+        try:
+            er = upstream_json('/Shows/%s/Episodes?%s' % (
+                urllib.parse.quote(str(sid), safe=''),
+                urllib.parse.urlencode({'UserId': str(USER_ID)})), timeout=12.0)
+        except Exception as e:
+            sys.stderr.write('auto-next episodes %s failed: %s\n' % (sid, e))
+            return []
+        out = []
+        for ep in er.get('Items') or []:
+            ep['_seriesOrder'] = order
+            ep['_seriesId'] = str(sid)
+            out.append(ep)
+        return out
+
+    base_eps = _fetch_group(series_id, 0)
+    if not base_eps:
+        return None
+    display_series = str(base_eps[0].get('SeriesName') or cur.get('SeriesName') or '').strip()
+    qkey = _title_key(display_series or cur.get('Name') or '')
+    search_term = re.sub(r'第\s*[0-9零〇一二两三四五六七八九十百]+\s*季', '', display_series).strip()
+    search_term = search_term or display_series
+    groups = [(series_id, base_eps)]
+    if qkey and search_term:
+        try:
+            sr = upstream_json('/Users/%s/Items?%s' % (
+                urllib.parse.quote(str(USER_ID), safe=''),
+                urllib.parse.urlencode({
+                    'SearchTerm': search_term, 'Recursive': 'true',
+                    'IncludeItemTypes': 'Series', 'Limit': '12',
+                })), timeout=10.0)
+            for sit in sr.get('Items') or []:
+                if str(sit.get('Type') or '') != 'Series':
+                    continue
+                sid = str(sit.get('Id') or '')
+                if not sid or sid == series_id or any(sid == g[0] for g in groups):
+                    continue
+                if _title_key(sit.get('Name')) != qkey:
+                    continue
+                groups.append((sid, _fetch_group(sid, len(groups))))
+                if len(groups) >= 8:
+                    break
+        except Exception as e:
+            sys.stderr.write('auto-next sibling series failed: %s\n' % e)
+    all_eps, seen = [], set()
+    for _sid, eps in groups:
+        for ep in eps:
+            eid = str(ep.get('Id') or '')
+            if not eid or eid in seen:
+                continue
+            seen.add(eid)
+            all_eps.append(ep)
+    all_eps.sort(key=_episode_sort_key)
+    idx = next((i for i, e in enumerate(all_eps) if str(e.get('Id')) == item_id), -1)
+    if idx < 0 or idx + 1 >= len(all_eps):
+        return None
+    nxt = all_eps[idx + 1]
+    s_no = int(nxt.get('ParentIndexNumber') or 0)
+    e_no = int(nxt.get('IndexNumber') or 0)
+    ep_name = str(nxt.get('Name') or '').strip()
+    s_name = str(nxt.get('SeriesName') or display_series or '').strip()
+    return {
+        'itemId': str(nxt.get('Id')),
+        'title': ep_name or s_name,
+        'seriesName': s_name,
+        'season': s_no,
+        'episode': e_no,
+        'episodeName': ep_name,
+        'display': _episode_display(s_name, s_no, e_no, ep_name),
+        'duration': int(int(nxt.get('RunTimeTicks') or 0) // 10000000),
+    }
+
+
+def auto_next_remaining_delay(sess, pos):
+    """整集数据已输出完后的等待秒数：未播完的缓冲时长 + 少量起播延迟。
+
+    转码流按实时输出，剩余时长封顶 300s 防止异常；
+    原画直推下载可能远快于播放，剩余时长就是真实待播时长，不封顶。
+    """
+    dur = float((sess or {}).get('duration') or 0)
+    remain = max(0.0, dur - float(pos or 0)) if dur > 0 else 0.0
+    extra = max(0.5, _AUTO_NEXT_DELAY)
+    if (sess or {}).get('kind') == 'direct':
+        return remain + extra
+    return min(remain, 300.0) + extra
+
+
+def _auto_next_aborted(item, sess, ctx_snapshot):
+    """等待续投期间检查是否应放弃：返回原因字符串（空串=仍有效）。"""
+    if sess.get('stopped'):
+        return 'stopped'
+    cur = get_cast_context(item)
+    if not cur or float(cur.get('ts') or 0) != float(ctx_snapshot.get('ts') or 0):
+        return 'context'
+    if (_LAST_CAST.get('item') != str(item)
+            or float(_LAST_CAST.get('ts') or 0) != float(ctx_snapshot.get('ts') or 0)):
+        return 'newer cast'
+    return ''
+
+
+def _auto_next_push(key, item, sess, ctx_snapshot, next_ep, delay):
+    """后台把下一集重新投到同一电视；期间若有新投屏/用户停止则放弃，失败重试。"""
+    try:
+        ctrl = str(ctx_snapshot.get('controlURL') or '')
+        svc = str(ctx_snapshot.get('avService') or _DLNA_AVT_SVC)
+        opts = normalize_cast_options(dict(ctx_snapshot, transcode=ctx_snapshot.get('transcode', True)))
+        transcode = bool(opts['transcode'])
+        next_id = str(next_ep.get('itemId') or '')
+        if not ctrl or not next_id:
+            return
+        wait = max(0.0, float(delay or 0))
+        for attempt in range(4):
+            end_wait = time.time() + wait
+            while True:
+                why = _auto_next_aborted(item, sess, ctx_snapshot)
+                if why:
+                    sys.stderr.write('auto-next aborted (%s) item=%s\n' % (why, item))
+                    return
+                left = end_wait - time.time()
+                if left <= 0:
+                    break
+                time.sleep(min(left, 0.5))
+            try:
+                dlna_send_play(ctrl, svc, next_id, start=0, transcode=transcode,
+                               fallback_title=next_ep.get('display') or next_ep.get('title') or '',
+                               opts=opts,
+                               base=str(ctx_snapshot.get('streamBase') or DLNA_STREAM_BASE))
+            except Exception as e:
+                sys.stderr.write('auto-next push attempt=%d %s failed: %s\n'
+                                 % (attempt + 1, next_id, e))
+                wait = 4.0
+                continue
+            # 下一集已开始，把上一集记为已看完（原画直推下载快于播放时尤其需要）
+            try:
+                fin_pos = float(sess.get('duration') or 0)
+                if fin_pos > 0:
+                    sess['position'] = fin_pos
+                    progress_tick(sess, fin_pos, paused=False, force_report=True)
+            except Exception as e:
+                sys.stderr.write('auto-next finish report %s failed: %s\n' % (item, e))
+            dur = int(next_ep.get('duration') or 0) or item_duration_seconds(next_id)
+            newctx = {
+                'uid': int(ctx_snapshot.get('uid') or _default_uid()),
+                'speaker': ctx_snapshot.get('speaker') or '',
+                'device': ctx_snapshot.get('device') or '',
+                'deviceName': ctx_snapshot.get('deviceName') or '',
+                'controlURL': ctrl,
+                'avService': svc,
+                'title': next_ep.get('title') or '',
+                'episodeName': next_ep.get('episodeName') or '',
+                'seriesName': next_ep.get('seriesName') or '',
+                'season': next_ep.get('season') or 0,
+                'episode': next_ep.get('episode') or 0,
+                'duration': dur,
+                'transcode': transcode,
+                'mode': opts['mode'],
+                'quality': opts['quality'],
+                'audioTrack': opts['audioTrack'],
+                'subtitleMode': opts['subtitleMode'],
+                'subtitleTrack': opts['subtitleTrack'],
+                'source': 'auto_next',
+                'binding': ctx_snapshot.get('binding') or {},
+                'fromItem': str(item),
+                'streamBase': str(ctx_snapshot.get('streamBase') or DLNA_STREAM_BASE),
+            }
+            remember_cast_context(next_id, newctx)
+            sys.stderr.write('auto-next %s -> %s (%s) transcode=%s\n'
+                             % (item, next_id, next_ep.get('display') or '', transcode))
+            try:
+                access_log('auto-next', 'CAST', '/dlna/' + next_id, 200,
+                           'from=%s dev=%s uid=%s' % (item, ctx_snapshot.get('device') or ctrl,
+                                                      newctx['uid']))
+            except Exception:
+                pass
+            return
+        sys.stderr.write('auto-next giving up item=%s next=%s\n' % (item, next_id))
+    finally:
+        try:
+            with _AUTO_NEXT_LOCK:
+                _AUTO_NEXT_PENDING.pop(key, None)
+        except Exception:
+            pass
+
+
+def maybe_auto_next(item, sess, ff_finished, pos=None):
+    """DLNA 转码流收尾时调用：仅当整集被 ffmpeg 正常输出完（非用户停止/提前断开）才安排续投下一集。"""
+    if not _AUTO_NEXT or not sess or not ff_finished:
+        return False
+    if sess.get('stopped'):
+        return False
+    ctx = get_cast_context(item)
+    if not ctx or not ctx.get('controlURL'):
+        # 无投屏上下文（直接拉流/上下文已过期）或非电视投屏：不自动下一集
+        return False
+    if (_LAST_CAST.get('item') != str(item)
+            or float(_LAST_CAST.get('ts') or 0) != float(ctx.get('ts') or 0)):
+        return False
+    next_ep = next_episode_after(item)
+    if not next_ep:
+        return False
+    if pos is None:
+        pos = session_position(sess, time.time())
+    delay = auto_next_remaining_delay(sess, pos)
+    with _AUTO_NEXT_LOCK:
+        _AUTO_NEXT_SEQ[0] += 1
+        key = _AUTO_NEXT_SEQ[0]
+        _AUTO_NEXT_PENDING[key] = {
+            'item': str(item), 'host': str(ctx.get('device') or ''),
+            'sess': sess, 'ts': time.time(),
+        }
+    t = threading.Thread(target=_auto_next_push,
+                         args=(key, str(item), sess, dict(ctx), next_ep, delay), daemon=True)
+    t.start()
+    sys.stderr.write('auto-next scheduled %s -> %s in %.1fs (pos=%.1f dur=%.1f)\n' % (
+        item, next_ep.get('itemId'), delay, float(pos or 0), float(sess.get('duration') or 0)))
+    return True
+
+
+_ITEM_PATH_CACHE = {}   # item_id -> (path, name, ts)，避免每次转码/投屏都回查上游
+_VIDEO_DIMS_CACHE = {}  # (path, mtime, size) -> (width, height)
+
+
+def _host_media_path(path):
+    """把 Jellyfin 容器内的媒体路径映射到 NAS 宿主机路径。"""
+    if not IS_JELLYFIN or not isinstance(path, str):
+        return path
+    for pre, host_pre in JF_PATH_MAP.items():
+        if path.startswith(pre):
+            return host_pre + path[len(pre):]
+    return path
+
+
+def item_file_path(item_id, max_age=600):
+    """从上游查条目的真实文件路径（供本机 ffmpeg 直读），带短时缓存。"""
+    now = time.time()
+    hit = _ITEM_PATH_CACHE.get(item_id)
+    if hit and now - hit[2] < max_age:
+        return hit[0], hit[1]
+    r = upstream_request('/Users/%s/Items/%s' % (urllib.parse.quote(USER_ID, safe=''),
+                                                  urllib.parse.quote(item_id, safe='')))
+    if getattr(r, 'status', getattr(r, 'code', 500)) != 200:
+        return None, None
+    obj = json.loads(r.read().decode('utf-8-sig', 'ignore'))
+    path, name = _host_media_path(obj.get('Path')), obj.get('Name')
+    if path:
+        _ITEM_PATH_CACHE[item_id] = (path, name, now)
+    return path, name
+
+
+def subtitle_track_key(opts):
+    """返回字幕轨缓存键：None=自动选轨（沿用历史 .ass 缓存），int=指定内封字幕轨序号。"""
+    opts = opts or {}
+    if opts.get('subtitleMode') == 'track':
+        try:
+            return int(opts.get('subtitleTrack') or 0)
+        except Exception:
+            return 0
+    return None
+
+
+def subtitle_cache_path(item_id, track=None):
+    """按条目 id（及可选字幕轨序号）缓存抽出的内封 ASS 字幕（首次 ~18s，之后复用）。"""
+    os.makedirs(SUB_CACHE, exist_ok=True)
+    base = re.sub(r'[^A-Za-z0-9_-]', '', str(item_id))
+    if track is None:
+        return os.path.join(SUB_CACHE, '%s.ass' % base)
+    return os.path.join(SUB_CACHE, '%s.t%d.ass' % (base, int(track)))
+
+
+def subtitle_none_path(item_id, track=None):
+    """无（可烧录）文本字幕轨的缓存标记，避免每次拉流重复尝试抽轨。"""
+    return subtitle_cache_path(item_id, track) + '.none'
+
+
+def probe_video_dims(path):
+    """快速读源视频宽高（带缓存），用于计算 QSV 等比缩放目标。"""
+    try:
+        st = os.stat(path)
+        key = (path, st.st_mtime, st.st_size)
+    except Exception:
+        key = (path, 0, 0)
+    hit = _VIDEO_DIMS_CACHE.get(key)
+    if hit is not None:
+        return hit
+    try:
+        out = subprocess.check_output(
+            [FFPROBE, '-v', 'error', '-select_streams', 'v:0',
+             '-show_entries', 'stream=width,height', '-of', 'csv=p=0:s=x', path],
+            timeout=10)
+        parts = out.decode('utf-8', 'ignore').strip().splitlines()[0].strip().split('x')
+        dims = (int(parts[0]), int(parts[1]))
+    except Exception:
+        dims = (0, 0)
+    if len(_VIDEO_DIMS_CACHE) > 256:
+        _VIDEO_DIMS_CACHE.clear()
+    _VIDEO_DIMS_CACHE[key] = dims
+    return dims
+
+
+def probe_video_height(path):
+    """快速读源视频高度，用于决定是否硬件缩放。"""
+    return probe_video_dims(path)[1]
+
+
+def fit_dims(w, h, max_h):
+    """按源宽高比缩到高度不超过 max_h 的偶数尺寸；源尺寸未知返回 None。"""
+    if not w or not h or max_h <= 0:
+        return None
+    if h <= max_h:
+        return w - (w % 2), h - (h % 2)
+    ow = int(round(w * float(max_h) / h))
+    ow -= ow % 2
+    return max(ow, 2), int(max_h)
+
+
+_SUB_LOCKS = {}
+_SUB_LOCKS_GUARD = threading.Lock()
+_SUB_RUNNING = set()          # 正在后台抽字幕的 itemId
+_SUB_RUNNING_LOCK = threading.Lock()
+
+# 可转成 ASS 文本烧录的字幕编码；PGS/DVD/DVB 等图形字幕无法转文本，跳过
+SUB_TEXT_CODECS = ('ass', 'ssa', 'subrip', 'srt', 'mov_text', 'webvtt', 'vtt', 'text',
+                   'microdvd', 'subviewer', 'mpl2', 'pjs', 'sami', 'realtext')
+SUB_BITMAP_CODECS = ('hdmv_pgs_subtitle', 'dvd_subtitle', 'dvb_subtitle', 'xsub', 'dvb_teletext')
+
+
+def _sub_lock(item_id, track=None):
+    key = (str(item_id), track)
+    with _SUB_LOCKS_GUARD:
+        return _SUB_LOCKS.setdefault(key, threading.Lock())
+
+
+def probe_subtitle_tracks(path):
+    """列出内封字幕轨（ffprobe 只读文件头，很快）。index 为全局流序号，供 -map 0:{index} 使用。"""
+    try:
+        out = subprocess.check_output(
+            [FFPROBE, '-v', 'error', '-select_streams', 's',
+             '-show_entries',
+             'stream=index,codec_name:stream_tags=language,title:stream_disposition=default,forced',
+             '-of', 'json', path], timeout=30)
+        data = json.loads(out.decode('utf-8', 'ignore'))
+    except Exception as e:
+        sys.stderr.write('subtitle probe failed: %s\n' % e)
+        return []
+    tracks = []
+    for st in data.get('streams', []) or []:
+        tags = st.get('tags') or {}
+        disp = st.get('disposition') or {}
+        tracks.append({
+            'index': st.get('index'),
+            'codec': str(st.get('codec_name') or '').lower(),
+            'lang': str(tags.get('language') or '').lower(),
+            'title': str(tags.get('title') or ''),
+            'default': bool(disp.get('default')),
+            'forced': bool(disp.get('forced')),
+        })
+    return tracks
+
+
+def probe_audio_tracks(path):
+    """列出内封音轨（ffprobe 只读文件头，track 为 0-based 音频轨序号，供 -map 0:a:N 使用）。"""
+    try:
+        out = subprocess.check_output(
+            [FFPROBE, '-v', 'error', '-select_streams', 'a',
+             '-show_entries',
+             'stream=index,codec_name,channels:stream_tags=language,title:stream_disposition=default',
+             '-of', 'json', path], timeout=30)
+        data = json.loads(out.decode('utf-8', 'ignore'))
+    except Exception as e:
+        sys.stderr.write('audio probe failed: %s\n' % e)
+        return []
+    tracks = []
+    for i, st in enumerate(data.get('streams', []) or []):
+        tags = st.get('tags') or {}
+        disp = st.get('disposition') or {}
+        tracks.append({
+            'track': i,
+            'index': st.get('index'),
+            'codec': str(st.get('codec_name') or '').lower(),
+            'channels': st.get('channels') or 0,
+            'lang': str(tags.get('language') or '').lower(),
+            'title': str(tags.get('title') or ''),
+            'default': bool(disp.get('default')),
+        })
+    return tracks
+
+
+def pick_text_subtitle(tracks):
+    """从字幕轨中挑一条可转文本的：优先中文（简/繁/双语），其次 ASS 样式轨，跳过 PGS 等图形字幕。"""
+    best, best_score = None, -999
+    for t in tracks:
+        codec = t['codec']
+        if codec in SUB_BITMAP_CODECS or 'pgs' in codec:
+            continue
+        if codec not in SUB_TEXT_CODECS:
+            continue
+        score = 0
+        title = t['title']
+        if (t['lang'] in ('chi', 'zho', 'zh', 'cmn', 'chs', 'cht')
+                or any(k in title for k in ('中', '简', '繁', 'Chinese', 'CHI', 'chs', 'cht'))):
+            score += 8
+        if codec in ('ass', 'ssa'):
+            score += 2
+        if t['default']:
+            score += 1
+        if t['forced']:
+            score -= 3
+        if score > best_score:
+            best, best_score = t, score
+    return best
+
+
+def ensure_subtitle(item_id, path, timeout=600, track=None):
+    """抽取可烧录的内封文本字幕并缓存为 ASS（带锁防并发重复抽）。返回缓存路径或 None。
+
+    track=None：自动挑中文文本字幕（历史行为）；track=int：按 Web 端所选字幕轨序号抽取。
+    ASS/SSA 直接 copy；subrip 等用 `-c:s ass` 转成 ASS（PlayRes 384x288，烧录时由 libass 缩放）。
+    4K 原盘（20GB+）需顺序读完整文件，首次约 2–4 分钟，故后台预抽 + UI 等待，正常路径不阻塞拉流。
+    """
+    ass = subtitle_cache_path(item_id, track)
+    none_mark = subtitle_none_path(item_id, track)
+    if os.path.isfile(ass) and os.path.getsize(ass) > 0:
+        return ass
+    if os.path.isfile(none_mark):
+        return None
+    with _sub_lock(item_id, track):
+        if os.path.isfile(ass) and os.path.getsize(ass) > 0:
+            return ass
+        if os.path.isfile(none_mark):
+            return None
+        tracks = probe_subtitle_tracks(path)
+        if track is not None:
+            idx = int(track)
+            pick = tracks[idx] if 0 <= idx < len(tracks) else None
+            if pick and (pick['codec'] in SUB_BITMAP_CODECS or 'pgs' in pick['codec']
+                         or pick['codec'] not in SUB_TEXT_CODECS):
+                pick = None   # 选中的是图形字幕，无法转 ASS
+        else:
+            pick = pick_text_subtitle(tracks)
+        if not pick:
+            # 没有文本字幕轨（无字幕或仅 PGS/DVD 图形字幕）：写标记，后续直接跳过
+            sys.stderr.write('subtitle none %s track=%s: no text track\n' % (item_id, track))
+            try:
+                open(none_mark, 'w').close()
+            except Exception:
+                pass
+            return None
+        tmp = ass + '.tmp.ass'   # 必须保留 .ass 后缀，否则 ffmpeg 无法推断输出封装
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        cmd = [FFMPEG, '-hide_banner', '-loglevel', 'error', '-y', '-i', path,
+               '-map', '0:%s' % pick['index']]
+        if pick['codec'] in ('ass', 'ssa'):
+            cmd += ['-c:s', 'copy', tmp]
+        else:
+            cmd += ['-c:s', 'ass', tmp]
+        ok = False
+        try:
+            subprocess.run(cmd, timeout=timeout, check=True)
+            if os.path.isfile(tmp) and os.path.getsize(tmp) > 0:
+                os.replace(tmp, ass)
+                ok = True
+                sys.stderr.write('subtitle ready %s: track=%s/%s %d B\n' % (
+                    item_id, pick['index'], pick['codec'], os.path.getsize(ass)))
+        except subprocess.TimeoutExpired:
+            # 超时不写 .none：大文件只是慢，下次还可重试
+            sys.stderr.write('subtitle timeout %s after %ss\n' % (item_id, timeout))
+        except Exception as e:
+            sys.stderr.write('subtitle extract %s failed: %s\n' % (item_id, e))
+            # 格式/解码等确定性失败：标记跳过，避免每次投屏空等
+            try:
+                open(none_mark, 'w').close()
+            except Exception:
+                pass
+        finally:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+        return ass if ok else None
+
+
+def subtitle_state(item_id, track=None):
+    """字幕缓存状态：ready（已就绪）/ pending（后台抽取中）/ none（无文本字幕）/ idle（未开始）。"""
+    ass = subtitle_cache_path(item_id, track)
+    if os.path.isfile(ass) and os.path.getsize(ass) > 0:
+        return 'ready'
+    if os.path.isfile(subtitle_none_path(item_id, track)):
+        return 'none'
+    with _SUB_RUNNING_LOCK:
+        if (str(item_id), track) in _SUB_RUNNING:
+            return 'pending'
+    return 'idle'
+
+
+def start_subtitle_job(item_id, path, track=None):
+    """后台启动字幕抽取（同一 item + 轨只跑一条）。返回当前状态 pending/ready/none。"""
+    st = subtitle_state(item_id, track)
+    if st != 'idle':
+        return st
+    key = (str(item_id), track)
+    with _SUB_RUNNING_LOCK:
+        if key in _SUB_RUNNING:
+            return 'pending'
+        _SUB_RUNNING.add(key)
+
+    def work():
+        try:
+            ensure_subtitle(item_id, path, track=track)
+        finally:
+            with _SUB_RUNNING_LOCK:
+                _SUB_RUNNING.discard(key)
+
+    threading.Thread(target=work, daemon=True).start()
+    return 'pending'
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write('[%s] %s\n' % (time.strftime('%H:%M:%S'), fmt % args))
+
+    def _cors(self):
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Access-Control-Allow-Headers', '*')
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+
+    def _json(self, obj, status=200):
+        body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _host(self):
+        h = (self.headers.get('Host') or '').strip()
+        if not re.match(r'^[A-Za-z0-9.\-:\[\]]+$', h):
+            h = '127.0.0.1:%d' % PORT
+        return h
+
+    def _scheme(self, host):
+        """外部访问协议：优先 X-Forwarded-Proto，其次按 HTTPS 域名白名单判断。"""
+        proto = (self.headers.get('X-Forwarded-Proto') or '').split(',')[0].strip().lower()
+        if proto in ('http', 'https'):
+            return proto
+        h = (host or '').strip().lower()
+        hostname = (h.split(']')[0] + ']') if h.startswith('[') else (
+            h.rsplit(':', 1)[0] if ':' in h else h)
+        return 'https' if hostname in HTTPS_HOSTS else 'http'
+
+    # ---- 鉴权 / 公网流地址 ----
+    def _cli_ip(self):
+        try:
+            return str(self.client_address[0])
+        except Exception:
+            return ''
+
+    def _cookie_auth(self):
+        raw = self.headers.get('Cookie') or ''
+        for part in raw.split(';'):
+            k, _, v = part.strip().partition('=')
+            if k == 'ugw_auth' and verify_session_token(v.strip()):
+                return True
+        return False
+
+    def _api_key_ok(self):
+        key = (self.headers.get('X-API-Key') or '').strip()
+        return bool(VOICE_API_KEY and key and hmac.compare_digest(key, VOICE_API_KEY))
+
+    def _req_is_external(self):
+        """是否外部（公网）访问：源地址非私网，或 Host 命中公网域名（DDNS/反代场景）。"""
+        if not is_private_ip(self._cli_ip()):
+            return True
+        host = (self.headers.get('Host') or '').strip().lower()
+        if host.startswith('['):
+            host = host.split(']')[0] + ']'
+        elif ':' in host:
+            host = host.rsplit(':', 1)[0]
+        return bool(host and host in PUBLIC_HOSTS)
+
+    def _stream_base(self, external=None, force_public=False):
+        """下发给电视/外部播放器的流地址前缀：内网用 LAN base，公网访问/外部投屏用公网 base。"""
+        if external is None:
+            external = self._req_is_external()
+        if force_public or external:
+            if PUBLIC_STREAM_BASE:
+                return PUBLIC_STREAM_BASE
+            host = self._host()
+            return '%s://%s' % (self._scheme(host), host)
+        return DLNA_STREAM_BASE
+
+    def _auth_ok(self, path, query='', allow_stream_sig=True):
+        """鉴权：未启用密码时全部放行；否则放行 API Key / 登录 Cookie / 流签名或媒体令牌 st。"""
+        if not auth_enabled():
+            return True
+        if self._api_key_ok() or self._cookie_auth():
+            return True
+        if allow_stream_sig and STREAM_SIGN_PATHS.match(path or ''):
+            qs = urllib.parse.parse_qs(query or '')
+            if verify_stream_sig(path, qs):
+                return True
+            st = (qs.get('st') or [''])[0]
+            if st and verify_session_token(st):
+                return True
+        return False
+
+    def _unauthorized(self, path='', query=''):
+        if STREAM_SIGN_PATHS.match(path or ''):
+            self._json({'ok': False, 'error': '播放链接已失效或签名无效', 'code': 'unauthorized'}, 401)
+        else:
+            self._json({'ok': False, 'error': '需要登录', 'code': 'unauthorized'}, 401)
+
+    def _login(self, data):
+        cli = self._cli_ip()
+        now = time.time()
+        with _LOGIN_LOCK:
+            rec = _LOGIN_FAILS.get(cli)
+            if rec and now - float(rec.get('ts') or 0) > 600:
+                _LOGIN_FAILS.pop(cli, None)
+                rec = None
+            if rec and int(rec.get('n') or 0) >= 10:
+                self._json({'ok': False, 'error': '尝试过于频繁，请 10 分钟后再试', 'code': 'rate_limited'}, 429)
+                return
+        try:
+            req = json.loads((data or b'{}').decode('utf-8'))
+        except Exception:
+            req = {}
+        if not auth_enabled():
+            self._json({'ok': True, 'enabled': False})
+            return
+        pw = str((req or {}).get('password') or '')
+        if pw and hmac.compare_digest(pw, WEB_PASSWORD):
+            with _LOGIN_LOCK:
+                _LOGIN_FAILS.pop(cli, None)
+            tok = make_session_token()
+            secure = '; Secure' if self._scheme(self._host()) == 'https' else ''
+            cookie = 'ugw_auth=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%d%s' % (tok, SESSION_TTL, secure)
+            body = json.dumps({'ok': True, 'enabled': True}).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Set-Cookie', cookie)
+            self.send_header('Cache-Control', 'no-store')
+            self._cors()
+            self.end_headers()
+            self.wfile.write(body)
+            access_log(cli, 'POST', '/api/login', 200, 'ok')
+            return
+        with _LOGIN_LOCK:
+            rec = _LOGIN_FAILS.setdefault(cli, {'n': 0, 'ts': now})
+            rec['n'] = int(rec.get('n') or 0) + 1
+        access_log(cli, 'POST', '/api/login', 401, 'bad password')
+        self._json({'ok': False, 'error': '口令错误', 'code': 'bad_password'}, 401)
+
+    def _logout(self):
+        body = json.dumps({'ok': True}).encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Set-Cookie', 'ugw_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0')
+        self.send_header('Cache-Control', 'no-store')
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _cast_link(self, req):
+        """生成可交给外部 DLNA App / 酒店电视的公网播放链接（带签名，默认 2h 有效）。"""
+        item = str((req or {}).get('itemId') or '').strip()
+        if not re.match(r'^[A-Za-z0-9_-]+$', item or ''):
+            self._json({'ok': False, 'error': 'itemId 无效'}, 400)
+            return
+        try:
+            start = max(0, int(float((req or {}).get('start') or 0)))
+        except Exception:
+            start = 0
+        opts = normalize_cast_options(req)
+        base = self._stream_base(force_public=True)
+        if opts['transcode']:
+            path = '/dlna/%s' % urllib.parse.quote(item, safe='')
+            extra = cast_stream_query(opts, start)
+        else:
+            path = '/videos/%s/stream.mp4' % urllib.parse.quote(item, safe='')
+            extra = ''
+        url = signed_stream_url(base, path, extra, ttl=CAST_LINK_SIGN_TTL)
+        self._json({'ok': True, 'url': url, 'mode': opts['mode'], 'base': base,
+                    'publicConfigured': bool(PUBLIC_STREAM_BASE),
+                    'expiresIn': CAST_LINK_SIGN_TTL if auth_enabled() else 0,
+                    'transcode': bool(opts['transcode'])})
+        access_log(self._cli_ip(), 'POST', '/api/cast/link', 200,
+                   'item=%s base=%s mode=%s' % (item, base, opts['mode']))
+
+    def _path_query(self):
+        """解析请求路径，顺带兼容客户端自带 /emby 前缀的接入方式。"""
+        p = urllib.parse.urlparse(self.path)
+        path, query = p.path, p.query
+        if path.startswith('/emby/'):
+            path = path[5:]
+        elif path == '/emby':
+            path = '/'
+        return path, query
+
+    def _system_info_public(self):
+        info = {}
+        try:
+            r = upstream_request('/System/Info')
+            if getattr(r, 'status', 200) == 200:
+                info = json.loads(r.read().decode('utf-8', 'ignore'))
+        except Exception:
+            pass
+        host = self._host()
+        self._json({
+            'ServerName': info.get('ServerName') or SERVER_NAME,
+            'Version': info.get('Version') or '4.8.0.0',
+            'ProductName': info.get('ProductName') or 'Emby Server',
+            'Id': info.get('Id') or 'ugreen-video-serv',
+            'OperatingSystem': info.get('OperatingSystem') or 'Linux',
+            'LocalAddress': '%s://%s' % (self._scheme(host), host),
+            'StartupWarnings': [],
+        })
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.end_headers()
+
+    def do_GET(self):
+        path, query = self._path_query()
+        if path == '/health':
+            self._json({'ok': True, 'userId': USER_ID, 'serverName': SERVER_NAME,
+                        'upstream': UPSTREAM, 'upstreamMode': UPSTREAM_MODE,
+                        'castApiVersion': '1.1', 'transcoder': 'h264_qsv'})
+            return
+        if path == '/api/auth':
+            authed = (not auth_enabled()) or self._cookie_auth() or self._api_key_ok()
+            out = {'ok': True, 'enabled': auth_enabled(), 'authed': authed,
+                   'external': self._req_is_external(),
+                   'publicBase': PUBLIC_STREAM_BASE, 'lanBase': DLNA_STREAM_BASE}
+            if authed and auth_enabled():
+                out['mediaToken'] = make_session_token(STREAM_SIGN_TTL)
+            self._json(out)
+            return
+        if path not in ('/', '/index.html') and not self._auth_ok(path, query):
+            self._unauthorized(path, query)
+            return
+        if path == '/api/config':
+            self._json({'ok': True, 'serverName': SERVER_NAME, 'userId': USER_ID,
+                        'username': USER})
+            return
+        if path == '/api/cast/state':
+            with _WEB_CAST_LOCK:
+                state = dict(_WEB_CAST_NOTICE)
+            state['ok'] = True
+            self._json(state)
+            return
+        if path in ('/', '/index.html'):
+            self._serve_index()
+            return
+        if path == '/System/Info/Public':
+            self._system_info_public()
+            return
+        # 部分客户端用 GET 拉 PlaybackInfo，上游只支持 POST，这里代转
+        if re.match(r'^/Items/[^/]+/PlaybackInfo/?$', path):
+            self._proxy(path + ('?' + query if query else ''), 'POST', b'{}', json_body=True)
+            return
+        m = re.match(r'^/transcode/([A-Za-z0-9_-]+)/?$', path)
+        if m:
+            self._transcode(m.group(1), urllib.parse.parse_qs(query))
+            return
+        if path == '/api/dlna/devices':
+            ext = self._req_is_external()
+            self._json({'ok': True, 'devices': [] if ext else dlna_discover(),
+                        'streamBase': self._stream_base(ext), 'external': ext,
+                        'publicBase': PUBLIC_STREAM_BASE,
+                        'lanBase': DLNA_STREAM_BASE})
+            return
+        if path == '/api/voice/bindings':
+            self._voice_bindings_get()
+            return
+        if path == '/api/play/progress':
+            self._play_progress_get(urllib.parse.parse_qs(query))
+            return
+        if path == '/api/tracks':
+            q = urllib.parse.parse_qs(query)
+            item = (q.get('id') or [''])[0]
+            if not re.match(r'^[A-Za-z0-9_-]+$', item or ''):
+                self._json({'ok': False, 'error': 'id 无效'}, 400)
+                return
+            try:
+                fpath, _name = item_file_path(item)
+            except Exception:
+                fpath = None
+            auds = probe_audio_tracks(fpath) if fpath and os.path.isfile(fpath) else []
+            subs = probe_subtitle_tracks(fpath) if fpath and os.path.isfile(fpath) else []
+            for i, s in enumerate(subs):
+                s['track'] = i
+                s['text'] = (s['codec'] in SUB_TEXT_CODECS
+                             and s['codec'] not in SUB_BITMAP_CODECS
+                             and 'pgs' not in s['codec'])
+            self._json({'ok': True, 'audioTracks': auds, 'subtitleTracks': subs,
+                        'subtitleState': subtitle_state(item),
+                        'subtitleAutoState': subtitle_state(item)})
+            return
+        if path == '/api/subtitle/status':
+            q = urllib.parse.parse_qs(query)
+            item = (q.get('id') or [''])[0]
+            if not re.match(r'^[A-Za-z0-9_-]+$', item or ''):
+                self._json({'ok': False, 'error': 'id 无效'}, 400)
+                return
+            track = self._parse_track_param((q.get('track') or q.get('subtitleTrack') or [''])[0])
+            st = subtitle_state(item, track)
+            self._json({'ok': True, 'state': st, 'track': track})
+            return
+        m = re.match(r'^/dlna/([A-Za-z0-9_-]+)/?$', path)
+        if m:
+            self._dlna_stream(m.group(1), urllib.parse.parse_qs(query))
+            return
+        m = re.match(r'^/api/season/([A-Za-z0-9_-]+)/([A-Za-z0-9_-]+)\.m3u/?$', path)
+        if m:
+            self._season_playlist(m.group(1), m.group(2),
+                                  (urllib.parse.parse_qs(query).get('start') or [''])[0])
+            return
+        m = re.match(r'^/[Vv]ideos/([^/]+)/stream(?:\.[A-Za-z0-9]+)?/?$', path)
+        if m:
+            clean_q = strip_stream_auth_query(query)
+            if self._direct_cast_stream(m.group(1), path + ('?' + clean_q if clean_q else '')):
+                return
+        self._proxy(path + ('?' + query if query else ''), 'GET', None)
+
+    def do_HEAD(self):
+        path, query = self._path_query()
+        if path not in ('/health', '/api/auth', '/', '/index.html') and not self._auth_ok(path, query):
+            self.send_response(401)
+            self.send_header('Content-Length', '0')
+            self._cors()
+            self.end_headers()
+            return
+        if path in ('/', '/index.html'):
+            try:
+                size = os.path.getsize(INDEX)
+            except Exception:
+                size = 0
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(size))
+            self.send_header('Cache-Control', 'no-cache')
+            self._cors()
+            self.end_headers()
+            return
+        if path in ('/health', '/api/config'):
+            body = json.dumps({'ok': True}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self._cors()
+            self.end_headers()
+            return
+        if re.match(r'^/[Vv]ideos/[^/]+/stream(\.[A-Za-z0-9]+)?$', path):
+            # 客户端探测流地址：转成 HEAD 上游，避免出现 501
+            self.send_response(200)
+            self._cors()
+            self.end_headers()
+            return
+        self.send_response(200)
+        self._cors()
+        self.end_headers()
+
+    def do_POST(self):
+        path, query = self._path_query()
+        length = int(self.headers.get('Content-Length', '0') or '0')
+        data = self.rfile.read(length) if length > 0 else None
+        if path == '/api/login':
+            self._login(data)
+            return
+        if path == '/api/logout':
+            self._logout()
+            return
+        if not self._auth_ok(path, query, allow_stream_sig=False):
+            self._unauthorized(path, query)
+            return
+        if path == '/api/cast/link':
+            try:
+                req = json.loads(data.decode('utf-8')) if data else {}
+            except Exception:
+                req = {}
+            self._cast_link(req)
+            return
+        if path == '/api/play/progress':
+            self._play_progress_post(data)
+            return
+        if path in ('/api/dlna/play', '/api/voice/cast', '/api/dlna/control', '/api/voice/bindings'):
+            try:
+                req = json.loads(data.decode('utf-8')) if data else {}
+            except Exception:
+                req = {}
+            if path == '/api/voice/cast':
+                self._voice_cast(req)
+            elif path == '/api/dlna/control':
+                self._dlna_control(req)
+            elif path == '/api/voice/bindings':
+                self._voice_bindings_post(req)
+            else:
+                self._dlna_play(req)
+            return
+        if path == '/api/subtitle/prewarm':
+            try:
+                req = json.loads(data.decode('utf-8')) if data else {}
+            except Exception:
+                req = {}
+            self._subtitle_prewarm(req)
+            return
+        self._proxy(path + ('?' + query if query else ''), 'POST', data)
+
+    @staticmethod
+    def _parse_track_param(raw):
+        """解析字幕轨序号参数；'auto'/空 -> None（自动选中文文本轨）。"""
+        s = str(raw or '').strip().lower()
+        if s in ('', 'auto', 'none', 'null'):
+            return None
+        m = re.match(r'^(?:track:)?(\d+)$', s)
+        if not m:
+            return None
+        return max(0, min(int(m.group(1)), 31))
+
+    def _subtitle_prewarm(self, req):
+        """投屏弹窗打开时后台预抽内封字幕；立即返回 ready/pending/none，不阻塞请求。"""
+        item = str(req.get('itemId') or '').strip()
+        if not re.match(r'^[A-Za-z0-9_-]+$', item or ''):
+            self._json({'ok': False, 'error': 'itemId 无效'}, 400)
+            return
+        track = self._parse_track_param(req.get('track', req.get('subtitleTrack')))
+        st = subtitle_state(item, track)
+        if st != 'idle':
+            self._json({'ok': True, 'state': st, 'track': track})
+            return
+        path, name = item_file_path(item)
+        if not path or not os.path.isfile(path):
+            self._json({'ok': True, 'state': 'none', 'track': track})
+            return
+        self._json({'ok': True, 'state': start_subtitle_job(item, path, track), 'track': track})
+
+    def _voice_bindings_get(self):
+        cfg = load_bindings()
+        out = public_bindings(cfg)
+        out['ok'] = True
+        out['accounts'] = known_accounts()
+        self._json(out)
+
+    def _voice_bindings_post(self, req):
+        """更新语音投屏账号绑定：{defaultUid?, defaultUsername?, defaultPassword?, bindings?}。"""
+        if not isinstance(req, dict):
+            self._json({'ok': False, 'error': '请求体必须是 JSON 对象'}, 400)
+            return
+        cur = load_bindings()
+        cfg = {'defaultUid': cur['defaultUid'], 'bindings': []}
+        for k in ('defaultUsername', 'defaultPassword'):
+            if cur.get(k):
+                cfg[k] = cur[k]
+        if 'defaultUid' in req:
+            try:
+                du = int(req.get('defaultUid') or 0)
+            except Exception:
+                du = 0
+            if du <= 0:
+                self._json({'ok': False, 'error': 'defaultUid 必须是正整数'}, 400)
+                return
+            cfg['defaultUid'] = du
+        if 'defaultUsername' in req:
+            if req.get('defaultUsername'):
+                cfg['defaultUsername'] = str(req.get('defaultUsername')).strip()
+            else:
+                cfg.pop('defaultUsername', None)
+        if req.get('clearDefaultPassword'):
+            cfg.pop('defaultPassword', None)
+        elif req.get('defaultPassword'):
+            cfg['defaultPassword'] = str(req.get('defaultPassword'))
+        if 'bindings' in req:
+            raw_list = req.get('bindings')
+            if not isinstance(raw_list, list):
+                self._json({'ok': False, 'error': 'bindings 必须是数组'}, 400)
+                return
+            old_by_match = {}
+            for ob in cur['bindings']:
+                old_by_match[(tuple(ob.get('match') or []), int(ob.get('uid') or 0))] = ob
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    self._json({'ok': False, 'error': 'bindings 元素必须是对象'}, 400)
+                    return
+                matches = _match_list(item.get('match'))
+                try:
+                    uid = int(item.get('uid') or 0)
+                except Exception:
+                    uid = 0
+                if not matches or uid <= 0:
+                    self._json({'ok': False, 'error': '每条绑定需要 match 与正整数 uid'}, 400)
+                    return
+                old = old_by_match.get((tuple(matches), uid)) or {}
+                nb = {'match': matches, 'uid': uid}
+                label = item.get('label') if 'label' in item else old.get('label')
+                if label:
+                    nb['label'] = str(label)
+                username = item.get('username') if 'username' in item else old.get('username')
+                if username:
+                    nb['username'] = str(username).strip()
+                if item.get('clearPassword'):
+                    pw = ''
+                elif item.get('password'):
+                    pw = str(item.get('password'))
+                else:
+                    pw = old.get('password') or ''
+                if pw:
+                    nb['password'] = pw
+                cfg['bindings'].append(nb)
+        cfg.setdefault('bindings', [])
+        save_bindings(cfg)
+        out = public_bindings(load_bindings())
+        out.update({'ok': True, 'saved': True})
+        self._json(out)
+        access_log(self.client_address[0], 'POST', '/api/voice/bindings', 200,
+                   'default=%s rules=%d' % (out.get('defaultUid'), len(out.get('bindings') or [])))
+
+    def _play_progress_get(self, q):
+        """查询本地记录的 DLNA 投屏进度：/api/play/progress?uid=&itemId=。"""
+        raw_uid = (q.get('uid') or [''])[0].strip()
+        if raw_uid:
+            try:
+                uid = int(raw_uid)
+            except Exception:
+                self._json({'ok': False, 'error': 'uid 无效'}, 400)
+                return
+        else:
+            uid = match_binding((q.get('speaker') or [''])[0])['uid']
+        item = (q.get('itemId') or [''])[0].strip()
+        recs = list_local_progress(uid, item or None)
+        self._json({'ok': True, 'uid': uid, 'records': recs[:100]})
+
+    def _play_progress_post(self, data):
+        """Web 播放进度写入本项目本地文件（不回写绿联/Jellyfin）。"""
+        try:
+            req = json.loads((data or b'{}').decode('utf-8'))
+        except Exception:
+            req = {}
+        if not isinstance(req, dict):
+            req = {}
+        item = str(req.get('itemId') or '').strip()
+        if not re.match(r'^[A-Za-z0-9_.-]+$', item):
+            self._json({'ok': False, 'error': 'itemId 无效'}, 400)
+            return
+        try:
+            pos = max(0.0, float(req.get('position') or 0))
+        except Exception:
+            pos = 0.0
+        dur = req.get('duration')
+        try:
+            dur = max(0.0, float(dur)) if dur is not None else None
+        except Exception:
+            dur = None
+        uid = match_binding('')['uid']
+        meta = {k: req.get(k) for k in ('title', 'seriesName', 'season', 'episode', 'speaker', 'device')
+                if req.get(k) not in (None, '')}
+        meta['source'] = 'web'
+        save_local_progress(uid, item, pos, duration=dur, meta=meta)
+        self._json({'ok': True, 'uid': uid, 'itemId': item, 'position': round(pos, 3),
+                    'upstreamReport': UPSTREAM_PROGRESS_REPORT})
+
+    def _serve_index(self):
+        try:
+            with open(INDEX, 'rb') as f:
+                body = f.read()
+        except Exception as e:
+            body = ('<!doctype html><meta charset="utf-8"><h3>index.html 缺失: %s</h3>' % e).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-cache')
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _season_playlist(self, series_id, season_id, start_id):
+        """生成整季 M3U 播放列表，把当前选中的一集放到第一条，其余按集号顺序跟随。"""
+        items = []
+        try:
+            r = upstream_request('/Shows/%s/Episodes?SeasonId=%s&UserId=%s'
+                                 % (series_id, season_id, USER_ID))
+            if getattr(r, 'status', getattr(r, 'code', 502)) == 200:
+                items = json.loads(r.read().decode('utf-8-sig', 'ignore')).get('Items') or []
+        except Exception as e:
+            sys.stderr.write('season playlist upstream error: %s\n' % e)
+        if not items:
+            self._json({'error': '未找到该季分集'}, 404)
+            return
+        items.sort(key=lambda x: (x.get('ParentIndexNumber') or 0,
+                                  x.get('IndexNumber') or 0,
+                                  x.get('Name') or ''))
+        first = [x for x in items if x.get('Id') == start_id]
+        ordered = first + [x for x in items if x.get('Id') != start_id]
+        base = self._stream_base()
+        head = first[0] if first else items[0]
+        series_name = (head.get('SeriesName') or items[0].get('SeriesName') or '').strip()
+        season_no = head.get('ParentIndexNumber') or items[0].get('ParentIndexNumber') or 0
+        season_name = head.get('SeasonName') or ('第 %s 季' % season_no if season_no else '')
+        pl_title = series_name
+        if season_name and season_name not in series_name:
+            pl_title = (series_name + ' ' + season_name).strip()
+        lines = ['#EXTM3U', '#PLAYLIST:' + pl_title]
+        for it in ordered:
+            dur = int((it.get('RunTimeTicks') or 0) / 1e7)
+            s = it.get('ParentIndexNumber') or season_no or 0
+            e = it.get('IndexNumber') or 0
+            title = ('S%02dE%02d ' % (s, e) if e else '') + (it.get('Name') or it.get('Id') or '')
+            title = title.replace('\r', ' ').replace('\n', ' ')
+            lines.append('#EXTINF:%d,%s' % (dur if dur > 0 else -1, title))
+            vpath = '/videos/%s/stream.mp4' % urllib.parse.quote(str(it.get('Id')), safe='')
+            lines.append(signed_stream_url(base, vpath))
+        body = b'\xef\xbb\xbf' + ('\n'.join(lines) + '\n').encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'audio/x-mpegurl; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Content-Disposition', 'inline; filename="season.m3u"')
+        self.send_header('Cache-Control', 'no-store')
+        self._cors()
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _direct_cast_applies(self, item):
+        """当前请求是否属于电视的原画直推流（投屏上下文 transcode=false 且来自该电视）。"""
+        cli = self.client_address[0]
+        now = time.time()
+        ctx = get_cast_context(item)
+        if (ctx and now - float(ctx.get('ts') or 0) <= 6 * 3600
+                and not _as_bool(ctx.get('transcode'), True) and ctx.get('controlURL')):
+            dev = str(ctx.get('device') or '')
+            if not dev or dev == cli:
+                return True
+        with _DIRECT_LOCK:
+            ts = _DIRECT_PENDING.get((cli, str(item)))
+        return bool(ts and now - float(ts) <= 120.0)
+
+    def _direct_cast_stream(self, item, full_path):
+        """原画直推（/videos/{id}/stream.mp4）：透传 Range/206 的同时，
+        像转码流一样记本地/绿联进度、接入暂停继续停止，整集送完后按剩余播放时长自动续投下一集。
+        """
+        if not self._direct_cast_applies(item):
+            return False
+        cli = self.client_address[0]
+        t_req = time.time()
+        with _DIRECT_LOCK:
+            _DIRECT_PENDING.pop((cli, str(item)), None)
+        ctx = get_cast_context(item)
+        if ctx and t_req - float(ctx.get('ts') or 0) > 6 * 3600:
+            ctx = {}
+        if not ctx or _as_bool(ctx.get('transcode'), True) or not ctx.get('controlURL'):
+            # 竞态：SOAP 已让电视开始拉流，但 remember_cast_context 还没写入，稍等片刻
+            for _ in range(20):
+                time.sleep(0.1)
+                c = get_cast_context(item)
+                if c and not _as_bool(c.get('transcode'), True) and c.get('controlURL'):
+                    ctx = c
+                    break
+                if c and not ctx:
+                    ctx = c
+        if not ctx:
+            ctx = {'uid': int(match_binding('')['uid']), 'speaker': '', 'device': cli,
+                   'transcode': False, 'source': 'direct_stream'}
+        uid = int(ctx.get('uid') or _default_uid())
+        meta = {
+            'title': ctx.get('title') or '',
+            'seriesName': ctx.get('seriesName') or '',
+            'season': ctx.get('season') or 0,
+            'episode': ctx.get('episode') or 0,
+            'speaker': ctx.get('speaker') or '',
+            'device': ctx.get('device') or cli,
+            'source': ctx.get('source') or 'direct_stream',
+        }
+        dur = float(ctx.get('duration') or 0)
+        if dur <= 0:
+            dur = float(item_duration_seconds(item) or 0)
+        # 同机同条目的旧待续投一律作废（新请求/重新投屏/拖动都以此请求为准）
+        with _AUTO_NEXT_LOCK:
+            for rec in _AUTO_NEXT_PENDING.values():
+                if str(rec.get('item')) == str(item) and str(rec.get('host')) == cli:
+                    rec['sess']['stopped'] = True
+
+        fwd = {}
+        for k in ('Range', 'If-Range', 'Accept'):
+            if self.headers.get(k):
+                fwd[k] = self.headers.get(k)
+        try:
+            r = upstream_request(full_path, 'GET', fwd)
+        except Exception as e:
+            self._json({'error': str(e)}, 502)
+            access_log(cli, 'GET', '/videos/' + item, 502, str(e)[:120])
+            return True
+        status = getattr(r, 'status', getattr(r, 'code', 502))
+        if status not in (200, 206):
+            # 上游异常：原样透传，不建会话、不动进度
+            self.send_response(status)
+            for k in ('Content-Type', 'Content-Length', 'Content-Range'):
+                v = r.headers.get(k)
+                if v:
+                    self.send_header(k, v)
+            self._cors()
+            self.end_headers()
+            try:
+                while True:
+                    chunk = r.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            except Exception:
+                pass
+            finally:
+                try:
+                    r.close()
+                except Exception:
+                    pass
+            access_log(cli, 'GET', '/videos/' + item, status, 'direct upstream non-stream')
+            return True
+
+        expected = 0
+        clen_h = r.headers.get('Content-Length')
+        if clen_h:
+            try:
+                expected = int(clen_h)
+            except Exception:
+                expected = 0
+        total_bytes, range_start, range_end = 0, 0, None
+        if status == 206:
+            cr = r.headers.get('Content-Range', '') or ''
+            mm = re.match(r'bytes\s+(\d+)-(\d+)/(\d+|\*)', cr)
+            if mm:
+                range_start = int(mm.group(1))
+                range_end = int(mm.group(2))
+                if mm.group(3).isdigit():
+                    total_bytes = int(mm.group(3))
+            if expected <= 0 and range_end is not None:
+                expected = range_end - range_start + 1
+        elif expected > 0:
+            total_bytes = expected
+        reaches_end = (status == 200) or (
+            range_end is not None and (total_bytes <= 0 or range_end >= total_bytes - 1))
+        offset_s = 0.0
+        if total_bytes > 0 and dur > 0:
+            offset_s = min(dur, dur * (float(range_start) / float(total_bytes)))
+
+        # 同一播放的连续 Range 分段：沿用原播放时间轴（首段起点 + 墙钟流逝），
+        # 否则按本次起点（拖动/重投）重置时间轴。
+        offset_use, start_use, paused_total = offset_s, t_req, 0.0
+        with _DIRECT_LOCK:
+            prev = _DIRECT_SESSIONS.get((cli, item))
+            if isinstance(prev, dict):
+                prev['stopped'] = True
+            for k in [k for k, v in _DIRECT_SESSIONS.items()
+                      if isinstance(v, dict) and v.get('end_ts')
+                      and t_req - float(v.get('end_ts') or 0) > 6 * 3600]:
+                _DIRECT_SESSIONS.pop(k, None)
+        if (isinstance(prev, dict) and prev.get('kind') == 'direct'
+                and float(prev.get('ctx_ts') or 0) == float(ctx.get('ts') or 0)
+                and prev.get('delivered_end_byte') is not None
+                and int(prev.get('delivered_end_byte')) == int(range_start)
+                and 0 <= t_req - float(prev.get('end_ts') or 0) <= 30.0):
+            offset_use = float(prev.get('offset') or 0.0)
+            start_use = float(prev.get('start_ts') or t_req)
+            paused_total = float(prev.get('paused_total') or 0.0) + max(
+                0.0, t_req - float(prev.get('end_ts') or t_req))
+        sess = {
+            'kind': 'direct', 'offset': offset_use, 'start_ts': start_use, 'end_ts': None,
+            'uid': uid, 'item': item, 'meta': meta, 'duration': dur,
+            'paused_at': None, 'paused_total': paused_total, 'last_ug_ts': 0.0,
+            'last_tick': t_req, 'position': offset_s, 'stopped': False,
+            'bytes_sent': 0, 'expected_bytes': expected, 'total_bytes': total_bytes,
+            'range_start_byte': range_start, 'delivered_end_byte': None,
+            'reaches_end': bool(reaches_end), 'ctx_ts': float(ctx.get('ts') or 0),
+        }
+        with _DIRECT_LOCK:
+            _DIRECT_SESSIONS[(cli, item)] = sess
+
+        self.send_response(status)
+        for k in ('Content-Type', 'Content-Length', 'Content-Range',
+                  'Accept-Ranges', 'Content-Disposition'):
+            v = r.headers.get(k)
+            if v:
+                self.send_header(k, v)
+        if not r.headers.get('Content-Length'):
+            self.close_connection = True
+        self.send_header('Cache-Control', 'no-store')
+        self._cors()
+        self.end_headers()
+        sent = 0
+        clean_eof = False
+        try:
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    clean_eof = True
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                sent += len(chunk)
+                sess['bytes_sent'] = sent
+                sess['delivered_end_byte'] = range_start + sent
+                tnow = time.time()
+                if tnow - float(sess.get('last_tick') or t_req) >= 10.0:
+                    sess['last_tick'] = tnow
+                    if not sess.get('paused_at') and not sess.get('stopped'):
+                        pos = session_position(sess, tnow)
+                        sess['position'] = pos
+                        try:
+                            progress_tick(sess, pos, paused=False, force_report=False, now=tnow)
+                        except Exception as e:
+                            sys.stderr.write('direct tick %s failed: %s\n' % (item, e))
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            ended = time.time()
+            try:
+                r.close()
+            except Exception:
+                pass
+            current = False
+            with _DIRECT_LOCK:
+                current = _DIRECT_SESSIONS.get((cli, item)) is sess
+                if current:
+                    sess['end_ts'] = ended
+            if current:
+                elapsed_stream = max(0.0, ended - t_req)
+                playback_like = bool(
+                    reaches_end or expected <= 0 or elapsed_stream >= 3.0
+                    or (total_bytes > 0 and expected >= max(1048576, int(total_bytes * 0.05))))
+                received_all = expected > 0 and sent >= expected
+                finished = bool(not sess.get('stopped') and (
+                    (received_all and reaches_end)
+                    or (expected <= 0 and clean_eof and sent > 0)))
+                pos = session_position(sess, ended)
+                sess['position'] = pos
+                if playback_like:
+                    try:
+                        progress_tick(sess, pos, paused=bool(sess.get('stopped')),
+                                      force_report=True, now=ended)
+                    except Exception as e:
+                        sys.stderr.write('direct final progress %s failed: %s\n' % (item, e))
+                if finished:
+                    try:
+                        if maybe_auto_next(item, sess, True, pos):
+                            access_log(cli, 'AUTO-NEXT', '/videos/' + item, 200,
+                                       'queued direct pos=%.1f dur=%.1f' % (
+                                           pos, float(sess.get('duration') or 0)))
+                    except Exception as e:
+                        sys.stderr.write('direct auto-next schedule %s failed: %s\n' % (item, e))
+            access_log(cli, 'GET', '/videos/' + item, status,
+                       'DIRECT %d/%d range=%s uid=%s%s' % (
+                           sent, expected, self.headers.get('Range') or '-', uid,
+                           ' stopped' if sess.get('stopped') else ''))
+        return True
+
+    def _proxy(self, path, method, data, json_body=False):
+        orig_path = path.partition('?')[0]
+        # 播放流路径归一：客户端可能请求 /Videos/{id}/stream、/stream.mkv 等变体
+        pp, sep, qs = path.partition('?')
+        m = re.match(r'^/[Vv]ideos/([^/]+)/stream(?:\.[A-Za-z0-9]+)?/?$', pp)
+        if m:
+            pp = '/videos/%s/stream.mp4' % m.group(1)
+        clean_qs = strip_stream_auth_query(qs) if sep else ''
+        path = pp + ('?' + clean_qs if clean_qs else '')
+
+        fwd = {}
+        for k in ('Range', 'If-Range', 'Content-Type', 'Accept'):
+            if self.headers.get(k):
+                fwd[k] = self.headers.get(k)
+        if json_body:
+            fwd['Content-Type'] = 'application/json'
+            if data is not None:
+                fwd['Content-Length'] = str(len(data))
+        ua = (self.headers.get('User-Agent') or '')[:48]
+        note = ua + ((' range=' + self.headers.get('Range')) if self.headers.get('Range') else '')
+        try:
+            r = upstream_request(path, method, fwd, data)
+        except Exception as e:
+            self._json({'error': str(e)}, 502)
+            access_log(self.client_address[0], method, orig_path, 502, note)
+            return
+        status = getattr(r, 'status', getattr(r, 'code', 502))
+        ctype = r.headers.get('Content-Type', '') or ''
+        host = self._host()
+        scheme = self._scheme(host)
+
+        # JSON 响应：补全媒体流必填字段、改写本机回环地址，再回给客户端
+        if status == 200 and 'json' in ctype.lower():
+            raw = b''
+            try:
+                raw = r.read(32 * 1024 * 1024)
+                obj = json.loads(raw.decode('utf-8-sig', 'ignore'))
+                body = json.dumps(normalize_payload(obj, host, scheme), ensure_ascii=False).encode('utf-8')
+            except Exception as e:
+                sys.stderr.write('normalize failed %s: %s\n' % (orig_path, e))
+                body = raw
+            self.send_response(status)
+            self.send_header('Content-Type', ctype or 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self._cors()
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            access_log(self.client_address[0], method, orig_path, status, note)
+            return
+
+        self.send_response(status)
+        for k in ('Content-Type', 'Content-Length', 'Content-Range', 'Accept-Ranges', 'Content-Disposition'):
+            v = r.headers.get(k)
+            if v:
+                self.send_header(k, v)
+        self._cors()
+        if not r.headers.get('Content-Length'):
+            self.close_connection = True
+        self.end_headers()
+        sent = 0
+        try:
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                sent += len(chunk)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            try:
+                r.close()
+            except Exception:
+                pass
+        access_log(self.client_address[0], method, orig_path, status, note + (' bytes=%d' % sent if sent else ''))
+
+    def _transcode(self, item, q):
+        tok = ensure_token()
+        start = q.get('start', ['0'])[0]
+        try:
+            float(start)
+        except Exception:
+            start = '0'
+        quality = q.get('quality', ['high'])[0]
+        src = '%s/videos/%s/stream.mp4?api_key=%s' % (
+            UPSTREAM, item, urllib.parse.quote(tok, safe=''))
+        if quality == 'audio':
+            # 场景 A 仅转音频：视频流原样拷贝（-c:v copy，零重编码、画质无损、几乎不占 N100，
+            # 实测 4K 片源 25–31x 实时），只把浏览器不支持的 DTS/EAC3/AC3/TrueHD 音轨转成 AAC。
+            cmd = [
+                FFMPEG, '-hide_banner', '-loglevel', 'error',
+                '-tls_verify', '0',
+                '-ss', start, '-i', src,
+                '-map', '0:v:0', '-map', '0:a:0?',
+                '-c:v', 'copy',
+                '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
+                '-avoid_negative_ts', 'make_zero',
+                '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+                '-f', 'mp4', 'pipe:1',
+            ]
+        else:
+            # 场景 B 视频转码（仅当视频格式/分辨率/码率确需调整，如 HEVC/AV1/4K）：
+            # N100 QSV 硬解 → scale_qsv 一次完成等比缩放 + 转 8bit nv12 → h264_qsv 编码。
+            # 必须显式 format=nv12：10bit HEVC 的 p010 QSV 帧若不转 8bit，h264_qsv 编码直接失败（空流）。
+            # 实测 4K 10bit HEVC → 1080p ≈ 5x 实时，720p ≈ 6.7x，480p ≈ 7.3x。
+            target_h = {'high': 1080, 'mid': 720, 'low': 480}.get(quality, 1080)
+            gq = {'high': '23', 'mid': '25', 'low': '27'}.get(quality, '23')
+            vf = 'scale_qsv=format=nv12'
+            try:
+                path, _ = item_file_path(item)
+                if path and os.path.isfile(path):
+                    sw, sh = probe_video_dims(path)
+                    fit = fit_dims(sw, sh, target_h)
+                    if fit:
+                        vf = 'scale_qsv=w=%d:h=%d:format=nv12' % fit
+            except Exception:
+                pass
+            cmd = [
+                FFMPEG, '-hide_banner', '-loglevel', 'error',
+                '-tls_verify', '0',
+                '-hwaccel', 'qsv', '-hwaccel_output_format', 'qsv',
+                '-ss', start, '-i', src,
+                '-map', '0:v:0', '-map', '0:a:0?',
+                '-vf', vf,
+                '-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', gq,
+                '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
+                '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+                '-f', 'mp4', 'pipe:1',
+            ]
+        self.send_response(200)
+        self.send_header('Content-Type', 'video/mp4')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Accept-Ranges', 'none')
+        self.close_connection = True
+        self._cors()
+        self.end_headers()
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+            err = proc.stderr.read().decode('utf-8', 'ignore')
+            if err:
+                sys.stderr.write('ffmpeg[%s]: %s\n' % (item, err[:600]))
+
+
+    def _dlna_play(self, req):
+        """控制电视：SetAVTransportURI 指向本机 TS 转码流 + Play。"""
+        ctrl = str(req.get('controlURL') or '')
+        svc = str(req.get('avTransportService') or _DLNA_AVT_SVC)
+        item = str(req.get('itemId') or '')
+        start = req.get('start', 0)
+        try:
+            start = max(0, float(start))
+        except Exception:
+            start = 0
+        opts = normalize_cast_options(req)
+        transcode = bool(opts['transcode'])
+        if not ctrl.startswith('http://') or not item:
+            self._json({'ok': False, 'error': '缺少 controlURL 或 itemId'}, 400)
+            return
+        # 安全：只允许控制局域网内的设备，避免被当成 SSRF 跳板
+        host = urllib.parse.urlparse(ctrl).hostname or ''
+        if not re.match(r'^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)', host):
+            self._json({'ok': False, 'error': '仅允许局域网设备'}, 400)
+            return
+        try:
+            base = DLNA_STREAM_BASE
+            out = dlna_send_play(ctrl, svc, item, start=start, transcode=transcode, opts=opts, base=base)
+            speaker = str(req.get('speaker') or 'web')
+            bind = match_binding(speaker)
+            uid = int(bind['uid'])
+            remember_cast_context(item, {
+                'uid': uid,
+                'speaker': speaker,
+                'device': host,
+                'deviceName': '',
+                'controlURL': ctrl,
+                'avService': svc,
+                'title': out.get('title') or '',
+                'duration': item_duration_seconds(item),
+                'transcode': transcode,
+                'mode': opts['mode'],
+                'quality': opts['quality'],
+                'audioTrack': opts['audioTrack'],
+                'subtitleMode': opts['subtitleMode'],
+                'subtitleTrack': opts['subtitleTrack'],
+                'source': 'dlna_play',
+                'streamBase': base,
+                'binding': {'source': bind.get('source'), 'matched': bind.get('matched'),
+                            'label': bind.get('label')},
+            })
+            self._json({'ok': True, 'url': out['url'], 'title': out['title'],
+                        'transcode': out['transcode'], 'uid': uid,
+                        'options': opts, 'subtitle': out.get('subtitle')})
+            access_log(self.client_address[0], 'POST', '/api/dlna/play', 200,
+                       'to=%s item=%s mode=%s atrack=%s sub=%s:%s uid=%s' % (
+                           host, item, opts['mode'], opts['audioTrack'],
+                           opts['subtitleMode'], opts['subtitleTrack'], uid))
+        except Exception as e:
+            sys.stderr.write('dlna play failed: %s\n' % e)
+            self._json({'ok': False, 'error': str(e)}, 502)
+            access_log(self.client_address[0], 'POST', '/api/dlna/play', 502, str(e)[:120])
+
+    def _voice_cast(self, req):
+        """语音投屏：片名→Emby 条目（含剧集选集/续播）→SSDP 找电视→同一 DLNA 播放链路。"""
+        raw = str(req.get('query') or req.get('q') or '').strip()
+        if not raw:
+            self._json({'ok': False, 'error': '缺少片名 query', 'code': 'bad_request'}, 400)
+            return
+        # 音响/语音推送没有 Web 设置入口：沿用服务端默认策略（transcode=True → 1080p 上限 +
+        # 第 1 条音轨转 AAC + 自动烧录中文文本字幕；口令含「原画/直推」时才不转码）。
+        opts = normalize_cast_options({'transcode': _as_bool(req.get('transcode'), True)})
+        transcode = bool(opts['transcode'])
+        want_dev = str(req.get('device') or '').strip()
+        speaker = str(req.get('speaker') or '').strip()
+        try:
+            res = resolve_voice_query(raw, speaker=speaker)
+            dev = pick_dlna_device(want_dev)
+            base = DLNA_STREAM_BASE
+            out = dlna_send_play(
+                dev.get('controlURL'), dev.get('avTransportService') or _DLNA_AVT_SVC,
+                res['itemId'], start=res.get('start') or 0, transcode=transcode,
+                fallback_title=res.get('display') or res.get('title') or raw, opts=opts,
+                base=base)
+            dev_info = {'name': dev.get('name') or '', 'host': dev.get('host') or ''}
+            dur = int(res.get('duration') or 0) or item_duration_seconds(res['itemId'])
+            remember_cast_context(res['itemId'], {
+                'uid': int(res.get('uid') or _default_uid()),
+                'speaker': speaker,
+                'device': dev_info['host'],
+                'deviceName': dev_info['name'],
+                'controlURL': dev.get('controlURL') or '',
+                'avService': dev.get('avTransportService') or _DLNA_AVT_SVC,
+                'title': res.get('title') or '',
+                'episodeName': res.get('episodeName') or '',
+                'seriesName': res.get('seriesName') or '',
+                'season': res.get('season') or 0,
+                'episode': res.get('episode') or 0,
+                'duration': dur,
+                'transcode': transcode,
+                'mode': opts['mode'],
+                'quality': opts['quality'],
+                'audioTrack': opts['audioTrack'],
+                'subtitleMode': opts['subtitleMode'],
+                'subtitleTrack': opts['subtitleTrack'],
+                'source': 'voice_cast',
+                'streamBase': base,
+                'binding': res.get('binding') or {},
+            })
+            self._json({
+                'ok': True,
+                'options': opts,
+                'query': raw,
+                'parsedQuery': parse_media_query(raw)[0],
+                'itemId': res['itemId'],
+                'type': res['type'],
+                'title': res['title'],
+                'seriesName': res.get('seriesName') or '',
+                'season': res.get('season') or 0,
+                'episode': res.get('episode') or 0,
+                'episodeName': res.get('episodeName') or '',
+                'display': res.get('display') or '',
+                'start': int(res.get('start') or 0),
+                'startSource': res.get('startSource') or '',
+                'duration': dur,
+                'uid': int(res.get('uid') or _default_uid()),
+                'binding': res.get('binding') or {},
+                'writeback': bool(res.get('writeback')),
+                'device': dev_info,
+                'transcode': transcode,
+                'url': out['url'],
+                'subtitle': out['subtitle'],
+            })
+            access_log(self.client_address[0], 'POST', '/api/voice/cast', 200,
+                       'query=%s -> %s item=%s dev=%s %s uid=%s start=%s(%s)' % (
+                           raw[:30], (res.get('display') or '')[:40], res['itemId'],
+                           dev_info['name'], 'transcode' if transcode else 'direct',
+                           res.get('uid'), res.get('start'), res.get('startSource') or '-'))
+        except VoiceCastError as e:
+            self._json({'ok': False, 'error': str(e), 'code': e.code}, e.status)
+            access_log(self.client_address[0], 'POST', '/api/voice/cast', e.status,
+                       'query=%s err=%s' % (raw[:30], str(e)[:120]))
+        except Exception as e:
+            sys.stderr.write('voice cast failed: %s\n' % e)
+            self._json({'ok': False, 'error': '投屏失败: %s' % e, 'code': 'cast_failed'}, 502)
+            access_log(self.client_address[0], 'POST', '/api/voice/cast', 502,
+                       'query=%s err=%s' % (raw[:30], str(e)[:120]))
+
+    def _dlna_control(self, req):
+        """已投屏电视的播放控制：暂停/继续/停止（AVTransport Pause/Play/Stop）。"""
+        act = str(req.get('action') or '').strip().lower()
+        table = {
+            'pause': ('Pause', '<InstanceID>0</InstanceID>'),
+            'resume': ('Play', '<InstanceID>0</InstanceID><Speed>1</Speed>'),
+            'play': ('Play', '<InstanceID>0</InstanceID><Speed>1</Speed>'),
+            'continue': ('Play', '<InstanceID>0</InstanceID><Speed>1</Speed>'),
+            'stop': ('Stop', '<InstanceID>0</InstanceID>'),
+        }
+        if act not in table:
+            self._json({'ok': False, 'error': '不支持的 action（支持 play/pause/resume/stop）',
+                        'code': 'bad_request'}, 400)
+            return
+        soap_act, args = table[act]
+        try:
+            dev = pick_dlna_device(str(req.get('device') or '').strip())
+            svc = dev.get('avTransportService') or _DLNA_AVT_SVC
+            soap_call(dev.get('controlURL'), svc, soap_act, args)
+            host = str(dev.get('host') or '')
+            if act == 'pause':
+                session_pause_host(host)
+            elif act in ('resume', 'play', 'continue'):
+                session_resume_host(host)
+            elif act == 'stop':
+                session_stop_host(host)
+            dev_info = {'name': dev.get('name') or '', 'host': host}
+            self._json({'ok': True, 'action': act, 'device': dev_info})
+            access_log(self.client_address[0], 'POST', '/api/dlna/control', 200,
+                       '%s dev=%s' % (soap_act, dev_info['name']))
+        except VoiceCastError as e:
+            self._json({'ok': False, 'error': str(e), 'code': e.code}, e.status)
+            access_log(self.client_address[0], 'POST', '/api/dlna/control', e.status, str(e)[:120])
+        except Exception as e:
+            sys.stderr.write('dlna control failed: %s\n' % e)
+            self._json({'ok': False, 'error': '电视控制失败: %s' % e, 'code': 'control_failed'}, 502)
+            access_log(self.client_address[0], 'POST', '/api/dlna/control', 502, str(e)[:120])
+
+    def _dlna_stream(self, item, q):
+        """给电视的标准 TS 流：按 Web 端设置的档位/音轨/字幕生成，边转边推。
+
+        无参数（语音/音响推送的默认链路）等价于 quality=high + atrack=0 + sub=auto。
+        quality=audio 时视频流原样拷贝、只把所选音轨转 AAC，不烧字幕。
+        """
+        cli = self.client_address[0]
+        now = time.time()
+        opts = normalize_cast_options({
+            'quality': (q.get('quality') or ['high'])[0],
+            'audioTrack': (q.get('atrack') or ['0'])[0],
+            'subtitle': (q.get('sub') or ['auto'])[0],
+        })
+        req_start = q.get('start', ['0'])[0]
+        try:
+            start = max(0.0, float(req_start))
+        except Exception:
+            start = 0.0
+        # 老电视 DLNA 会对无时长流周期性断开重连且总带 start=0；
+        # 同一 IP 短时间内重连同一条目，自动从上一次进度续播，避免从头开始。
+        resumed = False
+        with DLNA_RESUME_LOCK:
+            prev = DLNA_RESUME.get((cli, item))
+        if start == 0 and prev and prev.get('end_ts') and 0 < now - prev['end_ts'] < 30:
+            played = (prev['end_ts'] - prev['start_ts']
+                      - float(prev.get('paused_total') or 0))
+            if played > 15:
+                start = prev['offset'] + played
+                resumed = True
+        # 取投屏上下文（语音绑定账号/说话音箱/剧集信息/时长），用于本地进度与回写绿联
+        ctx = get_cast_context(item)
+        if not ctx or (time.time() - float(ctx.get('ts') or 0) > 6 * 3600):
+            b0 = match_binding('')
+            ctx = {'uid': int(b0['uid']), 'speaker': '', 'device': cli, 'source': 'dlna_stream'}
+        uid = int(ctx.get('uid') or _default_uid())
+        meta = {
+            'title': ctx.get('title') or '',
+            'seriesName': ctx.get('seriesName') or '',
+            'season': ctx.get('season') or 0,
+            'episode': ctx.get('episode') or 0,
+            'speaker': ctx.get('speaker') or '',
+            'device': ctx.get('device') or cli,
+            'source': ctx.get('source') or 'dlna_stream',
+        }
+        dur = float(ctx.get('duration') or 0)
+        if dur <= 0:
+            dur = float(item_duration_seconds(item) or 0)
+        sess = {
+            'offset': start, 'start_ts': now, 'end_ts': None,
+            'uid': uid, 'item': item, 'meta': meta, 'duration': dur,
+            'paused_at': None, 'paused_total': 0.0, 'last_ug_ts': 0.0,
+            'last_tick': now, 'position': start,
+        }
+        with DLNA_RESUME_LOCK:
+            DLNA_RESUME[(cli, item)] = sess
+
+        path, name = item_file_path(item)
+        if not path or not os.path.isfile(path):
+            self._json({'error': '片源路径不可达'}, 404)
+            return
+        # 音轨：Web 端选定第 N 条音轨（-map 0:a:N），超出文件实际轨数时回退第 0 条
+        atrack = int(opts['audioTrack'] or 0)
+        auds = probe_audio_tracks(path)
+        if auds and atrack >= len(auds):
+            atrack = 0
+        # 字幕：仅视频转码档位按 Web 端设置烧录；原画+AAC 与语音默认之外的 off 均不烧
+        ass = None
+        burn = False
+        sub_key = subtitle_track_key(opts)
+        if cast_subtitle_required(opts):
+            ass = subtitle_cache_path(item, sub_key)
+            if subtitle_state(item, sub_key) == 'idle':
+                # 后台预抽（同一 item + 轨只跑一条）；投屏弹窗已提前触发，这里兜底并最多等 20s
+                start_subtitle_job(item, path, sub_key)
+            for _ in range(40):
+                if subtitle_state(item, sub_key) != 'pending':
+                    break
+                time.sleep(0.5)
+            burn = os.path.isfile(ass) and os.path.getsize(ass) > 0
+        cmd = build_dlna_ffmpeg_cmd(path, opts, start=start, atrack=atrack, ass=ass, burn=burn)
+        self.send_response(200)
+        self.send_header('Content-Type', 'video/mpeg')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Accept-Ranges', 'none')
+        self.send_header('Connection', 'close')
+        self.close_connection = True
+        self._cors()
+        self.end_headers()
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        err_chunks = []
+
+        def _read_ff_progress():
+            """实时读取 ffmpeg -progress：拿到编码器实际输出时间戳，避免管道堵塞。"""
+            try:
+                for raw in proc.stderr:
+                    line = raw.decode('utf-8', 'ignore').strip()
+                    if line.startswith(('out_time_us=', 'out_time_ms=')):
+                        try:
+                            val = float(line.split('=', 1)[1])
+                            if val > 0:
+                                sess['media_pos'] = val / 1000000.0
+                                sess['media_pos_ts'] = time.time()
+                        except Exception:
+                            pass
+                    elif line:
+                        err_chunks.append(line)
+                        if len(err_chunks) > 40:
+                            del err_chunks[:-40]
+            except Exception:
+                pass
+
+        t_err = threading.Thread(target=_read_ff_progress, daemon=True)
+        t_err.start()
+        try:
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                # 播放中每 10s 记一次本地进度（ffmpeg 输出时间戳优先，墙钟兜底）
+                tnow = time.time()
+                if tnow - float(sess.get('last_tick') or now) >= 10.0:
+                    sess['last_tick'] = tnow
+                    if not sess.get('paused_at') and not sess.get('stopped'):
+                        pos = session_position(sess, tnow)
+                        sess['position'] = pos
+                        progress_tick(sess, pos, paused=False, force_report=False, now=tnow)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            ended = time.time()
+            # ffmpeg 正常退出（rc=0）说明整集已全部输出完；用户停止/提前断线时进程仍在或非 0
+            ff_rc = proc.poll()
+            if ff_rc is None and not sess.get('stopped'):
+                try:
+                    ff_rc = proc.wait(timeout=0.3)
+                except Exception:
+                    ff_rc = proc.poll()
+            ff_finished = (ff_rc == 0) and not sess.get('stopped')
+            with DLNA_RESUME_LOCK:
+                cur = DLNA_RESUME.get((cli, item))
+                if cur and cur.get('start_ts') == now:
+                    cur['end_ts'] = ended
+            # 收尾进度：流自然播完或电视断开/停止时记录并回写
+            pos = float(start or 0)
+            try:
+                pos = session_position(sess, ended)
+                sess['position'] = pos
+                progress_tick(sess, pos, paused=bool(sess.get('stopped')),
+                              force_report=True, now=ended)
+            except Exception as e:
+                sys.stderr.write('final progress %s failed: %s\n' % (item, e))
+            # 整集自然播完：按剩余缓冲时长延迟后自动把下一集推到同一电视
+            try:
+                if maybe_auto_next(item, sess, ff_finished, pos):
+                    access_log(cli, 'AUTO-NEXT', '/dlna/' + item, 200,
+                               'queued ff_rc=%s pos=%.1f dur=%.1f' % (
+                                   ff_rc, pos, float(sess.get('duration') or 0)))
+            except Exception as e:
+                sys.stderr.write('auto-next schedule %s failed: %s\n' % (item, e))
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+            t_err.join(timeout=3)
+            err = '\n'.join(err_chunks)
+            if err:
+                sys.stderr.write('dlna ffmpeg[%s]: %s\n' % (item, err[:600]))
+        access_log(cli, 'GET', '/dlna/' + item, 200,
+                   'DLNA mode=%s atrack=%s sub=%s:%s burn=%s start=%.1f%s uid=%s' % (
+                       opts['mode'], atrack, opts['subtitleMode'], opts['subtitleTrack'],
+                       int(burn), start, ' RESUMED' if resumed else '', uid))
+
+
+def xml_escape(s):
+    return (str(s).replace('&', '&amp;').replace('<', '&lt;')
+            .replace('>', '&gt;').replace('"', '&quot;').replace("'", '&apos;'))
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+if __name__ == '__main__':
+    try:
+        login()
+    except Exception as e:
+        sys.stderr.write('startup login failed (will retry on demand): %s\n' % e)
+    srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    sys.stderr.write('[%s] ugreen-server listening on %s:%d -> %s\n' %
+                     (time.strftime('%H:%M:%S'), HOST, PORT, UPSTREAM))
+    srv.serve_forever()

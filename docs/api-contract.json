@@ -1,0 +1,114 @@
+{
+  "contractVersion": "1.1",
+  "owner": "home-cast-gateway",
+  "consumer": "xiaomi_voice_bridge",
+  "purpose": "语音桥与媒体/投屏服务之间唯一跨项目接口契约。双方只依赖本契约，不共享代码、不共享私有配置、不共享媒体库 ID。",
+  "transport": {
+    "protocol": "HTTP/1.1 JSON",
+    "baseUrlInjection": "tv_cast_base（HA 配置条目或部署侧 xiaomi_voice_bridge_site.json；公网仓库不得写死内网地址）",
+    "auth": {
+      "status": "enabled_when_configured",
+      "header": "X-API-Key",
+      "serverEnv": "VOICE_API_KEY",
+      "clientConfig": "tv_cast_api_key",
+      "note": "媒体服务由本项目独立鉴权（WEB_PASSWORD / VOICE_API_KEY），与绿联/Jellyfin 账号解耦；语音桥配置的 tv_cast_api_key 非空时随请求发送 X-API-Key，服务端 VOICE_API_KEY 与之一致。未配置 Key 时契约 v1.0 行为向后兼容"
+    },
+    "timeoutSec": 45.0
+  },
+  "endpoints": {
+    "health": {
+      "method": "GET",
+      "path": "/health",
+      "response": {
+        "ok": "boolean",
+        "castApiVersion": "string（可选，1.0；线上旧版未输出，按可选处理）"
+      }
+    },
+    "voiceCast": {
+      "method": "POST",
+      "path": "/api/voice/cast",
+      "request": {
+        "query": "string，必填，剥离电视引导词后的片名/剧集名",
+        "transcode": "boolean，默认 true；口令含「原画/直推」时为 false",
+        "device": "string，可选，设备名子串",
+        "speaker": "string，可选，说话音箱/房间名，用于账号与续播绑定"
+      },
+      "successResponse": {
+        "ok": true,
+        "itemId": "string",
+        "title": "string",
+        "display": "string，用于日志/排障的可读名称",
+        "type": "string",
+        "transcode": "boolean",
+        "subtitle": "string，字幕抽取/烧录状态",
+        "start": "number，续播起点秒",
+        "duration": "number",
+        "uid": "number，进度归属账号",
+        "device": "object {name, host}",
+        "url": "string，电视直连流地址",
+        "options": "object，服务端实际生效的投屏档位/音轨/字幕"
+      },
+      "forbiddenOnSuccess": ["error"],
+      "errorResponse": {
+        "ok": false,
+        "error": "string",
+        "code": "string，可选"
+      },
+      "semantics": "后端负责搜索片库、选集与续播点、SSDP 发现电视、SOAP 下发、转码/字幕策略；语音桥不感知上述任何实现细节。"
+    },
+    "dlnaControl": {
+      "method": "POST",
+      "path": "/api/dlna/control",
+      "request": {
+        "action": "string，枚举 pause | resume | stop（服务端另兼容 play / continue）",
+        "device": "string，可选，设备名子串",
+        "speaker": "string，可选，说话音箱/房间名"
+      },
+      "successResponse": {
+        "ok": true,
+        "action": "string，归一化后的动作",
+        "device": "object {name, host}"
+      },
+      "forbiddenOnSuccess": ["error"],
+      "errorResponse": {
+        "ok": false,
+        "error": "string",
+        "code": "string，可选"
+      }
+    }
+  },
+  "haEvent": {
+    "name": "xiaomi_voice_bridge_tv_result",
+    "producer": "xiaomi_voice_bridge/tv_player.py",
+    "payload": {
+      "ok": "boolean",
+      "command": "string，原始口令",
+      "speaker": "string",
+      "parsed": "object，parse_command 输出",
+      "detail": "string，可读摘要或错误",
+      "response": "object，服务端原始响应",
+      "timestamp": "number，Unix 秒"
+    }
+  },
+  "clientContract": {
+    "module": "custom_components/xiaomi_voice_bridge/tv_player.py",
+    "parseCommand": {
+      "play": "{action: 'play', query: string, transcode: boolean}",
+      "control": "{action: 'pause' | 'resume' | 'stop'}",
+      "noMatch": "null（不接管，交回点歌/家电/小爱原生）"
+    },
+    "enabled": "tv_cast_enabled 为真且 tv_cast_base 非空才接管语音口令",
+    "failureIsolation": "HTTP 超时或异常只记日志并发事件，绝不阻断语音主流程"
+  },
+  "invariants": [
+    "语音桥只做口令解析、HTTP 调用与事件发射；不读媒体库、不拼流地址、不调用 SSDP/SOAP。",
+    "媒体服务只实现本契约；不依赖 Home Assistant 实体、音箱房间或语音口令分词规则。",
+    "上游媒体源（绿联 /emby、Jellyfin）属媒体服务内部实现，变更不得破坏本契约。",
+    "投屏进度由媒体服务从 NAS 实际输出流自记；DLNA 控制接口不返回播放进度，渲染器无需提供 GetPositionInfo。",
+    "新增请求字段必须可选并向后兼容；破坏性变更需提升 contractVersion 并双端同步。"
+  ],
+  "validation": {
+    "jointTest": "../tests/test_voice_bridge_contract.py",
+    "scope": "加载真实 tv_player.py 解析口令，按本契约比对请求字段，并用本地假服务端验证响应与事件"
+  }
+}

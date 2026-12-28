@@ -1,0 +1,16 @@
+.git
+.gitignore
+.env
+.env.*
+*.bak
+*.bak-*
+snapshots/
+TODO.md
+tests/
+tools/
+docs/
+node_modules/
+__pycache__/
+*.pyc
+*.pyo
+README.md

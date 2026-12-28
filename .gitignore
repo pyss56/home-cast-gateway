@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 私有配置与运行产物（只存在于 NAS，不入库）
+.env
+.env.*
+.voice_bindings.json
+.play_progress.json
+access.log
+server.log
+.subcache/
+
+# 线上版本快照（含旧默认口令，仅本地参考，不入库）
+snapshots/
+
+# 本地待办（含 NAS 部署路径与调研细节，不入库）
+TODO.md
+
+# 测试素材 / 依赖
+node_modules/
+*.bak
+*.bak-*
