@@ -123,6 +123,13 @@ parse_cases = [
     ("电视暂停", {"action": "pause"}),
     ("电视继续", {"action": "resume"}),
     ("停止投屏", {"action": "stop"}),
+    # 进度口令：不带片名，使用后端缓存的最近一次投屏记录
+    ("快进到十分钟", {"action": "seek", "position": 600}),
+    ("电视快进到十分钟", {"action": "seek", "position": 600}),
+    ("跳转到1小时20分30秒", {"action": "seek", "position": 4830}),
+    ("快退30秒", {"action": "seek", "delta": -30}),
+    ("快进5分钟", {"action": "seek", "delta": 300}),
+    ("回到开头", {"action": "seek", "position": 0}),
     ("打开电视", None),
     ("播放晴天", None),
 ]
@@ -184,6 +191,31 @@ check("事件字段", all(event_fields <= set(p.keys()) for _, p in hass.bus.eve
 check("事件 ok=true 且消费响应", all(p["ok"] is True and p["response"]["ok"] is True
                                  and p["response"]["itemId"] == cast_reply["itemId"]
                                  for _, p in hass.bus.events[:2]))
+
+# 进度跳转：经 /api/dlna/control 发送 action=seek（无需片名/设备，由后端取最近投屏记录）
+seek_reply = {
+    "ok": True, "action": "seek", "itemId": "2223-episode-17545",
+    "position": 600, "duration": 7200, "display": "欢迎来龙餐馆",
+    "device": {"name": "客厅电视", "host": "192.0.2.10"},
+}
+session.queue = [(200, seek_reply)]
+hass_seek = _Hass()
+taken = asyncio.run(tv.handle_command(hass_seek, "快进到十分钟", "speaker", cfg))
+seek_call = session.calls[-1]
+check("seek 口令被接管", taken is True)
+check("seek 请求 action/position",
+      seek_call["url"] == cfg["tv_cast_base"] + endpoints["dlnaControl"]["path"]
+      and seek_call["json"].get("action") == "seek"
+      and seek_call["json"].get("position") == 600
+      and "delta" not in seek_call["json"]
+      and seek_call["json"].get("speaker") == "speaker",
+      seek_call)
+check("seek 成功事件", len(hass_seek.bus.events) == 1
+      and hass_seek.bus.events[0][1]["ok"] is True
+      and hass_seek.bus.events[0][1]["response"].get("position") == 600)
+check("seek_announce_text 生成位置播报",
+      tv.seek_announce_text(seek_reply, {"action": "seek", "position": 600})
+      == "好的，已跳到10分，《欢迎来龙餐馆》")
 
 # 故障隔离：服务端异常不得阻断语音主流程，仍发 ok=false 事件
 hostile = _FakeSession([])

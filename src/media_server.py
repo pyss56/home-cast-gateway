@@ -756,6 +756,7 @@ class VoiceCastError(Exception):
 # ---------------- 语音账号绑定 / 本地播放进度 / 绿联进度回写 ----------------
 BINDINGS_FILE = os.path.join(STATE_DIR, '.voice_bindings.json')
 PLAY_PROGRESS_FILE = os.path.join(STATE_DIR, '.play_progress.json')
+LAST_CAST_FILE = os.path.join(STATE_DIR, '.last_cast.json')
 BINDINGS_LOCK = threading.Lock()
 ACCOUNT_TOKENS = {}        # uid -> {'token','username','ts'}，回写绿联用的非默认账号 token
 ACCOUNT_TOKENS_LOCK = threading.Lock()
@@ -766,6 +767,8 @@ _PROGRESS = None           # .play_progress.json 内存镜像 {'version':1,'reco
 _CAST_CONTEXT = {}         # itemId -> 最近一次投屏上下文（uid/speaker/device/title/...）
 _CAST_CONTEXT_LOCK = threading.Lock()
 _LAST_CAST = {'item': '', 'ts': 0.0}   # 最近一次投屏（item/ts），防止旧流的自动下一集串台
+_LAST_CAST_FULL = {}        # 最近一次投屏完整上下文（itemId/device/options/position），落盘 .last_cast.json
+_LAST_CAST_SAVE_TS = 0.0
 _WEB_CAST_NOTICE = {'seq': 0, 'ts': 0.0, 'item': '', 'uid': 0, 'source': '', 'device': ''}  # 投屏广播序号，Web 端据此停播
 _WEB_CAST_LOCK = threading.Lock()
 _DURATION_CACHE = {}       # itemId -> 秒
@@ -1192,15 +1195,29 @@ def spawn_progress_report(uid, item_id, position, paused=False):
 
 
 def remember_cast_context(item_id, ctx):
+    """登记最近一次投屏上下文，并把完整记录持久化到 .last_cast.json。"""
+    global _LAST_CAST_SAVE_TS
     ctx = dict(ctx or {})
-    ctx['ts'] = time.time()
+    now = time.time()
+    ctx['ts'] = now
+    rec = dict(ctx)
+    rec['itemId'] = str(item_id)
+    try:
+        rec.setdefault('position', float(ctx.get('start') or 0))
+    except Exception:
+        rec['position'] = 0.0
+    rec.setdefault('display', ctx.get('display') or ctx.get('title') or '')
+    rec['updatedAt'] = now
     with _CAST_CONTEXT_LOCK:
         _CAST_CONTEXT[str(item_id)] = ctx
         _LAST_CAST['item'] = str(item_id)
-        _LAST_CAST['ts'] = ctx['ts']
+        _LAST_CAST['ts'] = now
+        _LAST_CAST_FULL.clear()
+        _LAST_CAST_FULL.update(rec)
+        _LAST_CAST_SAVE_TS = now
         with _WEB_CAST_LOCK:
             _WEB_CAST_NOTICE['seq'] += 1
-            _WEB_CAST_NOTICE['ts'] = ctx['ts']
+            _WEB_CAST_NOTICE['ts'] = now
             _WEB_CAST_NOTICE['item'] = str(item_id)
             _WEB_CAST_NOTICE['uid'] = int(ctx.get('uid') or 0)
             _WEB_CAST_NOTICE['source'] = str(ctx.get('source') or '')
@@ -1209,6 +1226,110 @@ def remember_cast_context(item_id, ctx):
             old = sorted(_CAST_CONTEXT.items(), key=lambda kv: float(kv[1].get('ts') or 0))
             for k, _v in old[:len(old) - 100]:
                 _CAST_CONTEXT.pop(k, None)
+    try:
+        _atomic_write_json(LAST_CAST_FILE, rec, 0o600)
+    except Exception as e:
+        sys.stderr.write('save last cast failed: %s\n' % e)
+
+
+def load_last_cast():
+    """读取最近一次投屏记录（内存优先，冷启动回退 .last_cast.json）。"""
+    with _CAST_CONTEXT_LOCK:
+        if _LAST_CAST_FULL:
+            return dict(_LAST_CAST_FULL)
+    try:
+        with open(LAST_CAST_FILE, encoding='utf-8') as f:
+            raw = json.load(f)
+        if isinstance(raw, dict) and raw.get('itemId'):
+            with _CAST_CONTEXT_LOCK:
+                if not _LAST_CAST_FULL:
+                    _LAST_CAST_FULL.update(raw)
+                return dict(_LAST_CAST_FULL)
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        sys.stderr.write('load last cast failed: %s\n' % e)
+    return {}
+
+
+def update_last_cast_position(item_id, pos, force=False):
+    """同步最近一次投屏记录的播放进度；最多每 20 秒落盘一次，关键节点 force=True。"""
+    global _LAST_CAST_SAVE_TS
+    now = time.time()
+    persist = False
+    rec = None
+    with _CAST_CONTEXT_LOCK:
+        if str(_LAST_CAST_FULL.get('itemId') or '') != str(item_id):
+            return
+        try:
+            _LAST_CAST_FULL['position'] = max(0.0, float(pos or 0))
+        except Exception:
+            return
+        _LAST_CAST_FULL['updatedAt'] = now
+        if force or now - _LAST_CAST_SAVE_TS >= 20.0:
+            _LAST_CAST_SAVE_TS = now
+            persist = True
+            rec = dict(_LAST_CAST_FULL)
+    if persist and rec is not None:
+        try:
+            _atomic_write_json(LAST_CAST_FILE, rec, 0o600)
+        except Exception as e:
+            sys.stderr.write('persist last cast position failed: %s\n' % e)
+
+
+def current_cast_position(last=None):
+    """最近一次投屏的当前进度：优先活跃流会话，否则用记录里的 position。"""
+    last = last if isinstance(last, dict) else load_last_cast()
+    item = str((last or {}).get('itemId') or '')
+    host = str((last or {}).get('device') or '')
+    if item:
+        try:
+            for (cli, it), sess in list(DLNA_RESUME.items()):
+                if (str(it) == item and not sess.get('end_ts')
+                        and (not host or cli == host)):
+                    return session_position(sess)
+        except Exception:
+            pass
+        try:
+            with _DIRECT_LOCK:
+                for (cli, it), sess in list(_DIRECT_SESSIONS.items()):
+                    if (str(it) == item and not sess.get('end_ts')
+                            and (not host or cli == host)):
+                        return session_position(sess)
+        except Exception:
+            pass
+    try:
+        return max(0.0, float((last or {}).get('position') or 0))
+    except Exception:
+        return 0.0
+
+
+def mark_cast_sessions_superseded(item_id, host=''):
+    """跳转/重投前把旧流标为作废，避免旧会话收尾时把进度写回跳转前的位置。"""
+    host = str(host or '')
+    item_id = str(item_id or '')
+    for pool, lock in ((DLNA_RESUME, DLNA_RESUME_LOCK), (_DIRECT_SESSIONS, _DIRECT_LOCK)):
+        try:
+            with lock:
+                for (cli, it), sess in list(pool.items()):
+                    if str(it) != item_id or sess.get('end_ts'):
+                        continue
+                    if host and str(cli) != host:
+                        continue
+                    sess['superseded'] = True
+                    sess['stopped'] = True
+        except Exception:
+            pass
+    try:
+        with _AUTO_NEXT_LOCK:
+            for rec in _AUTO_NEXT_PENDING.values():
+                if str(rec.get('item') or '') == item_id:
+                    if host and str(rec.get('host') or '') != host:
+                        continue
+                    rec['sess']['stopped'] = True
+                    rec['sess']['superseded'] = True
+    except Exception:
+        pass
 
 
 def get_cast_context(item_id):
@@ -1262,6 +1383,7 @@ def progress_tick(cur, pos, paused=False, force_report=False, now=None):
         return
     meta = cur.get('meta') or {}
     save_local_progress(uid, item, pos, duration=cur.get('duration'), meta=meta)
+    update_last_cast_position(item, pos, force=force_report)
     if UPSTREAM_PROGRESS_REPORT and (force_report or now - float(cur.get('last_ug_ts') or 0) >= 9.0):
         cur['last_ug_ts'] = now
         spawn_progress_report(uid, item, pos, paused)
@@ -1885,6 +2007,45 @@ def _voice_result(item, typ, title, series_name, season, episode, ep_name, displ
     }
 
 
+def parse_dlna_time_seek(value):
+    """解析 HTTP 头 TimeSeekRange.dlna.org（如 npt=600- 或 npt=00:10:00-）为起始秒。"""
+    s = str(value or '').strip()
+    if not s:
+        return None
+    m = re.search(r'npt\s*=\s*([0-9:.]+)\s*-', s, re.I)
+    if not m:
+        return None
+    token = m.group(1)
+    try:
+        if ':' in token:
+            parts = [float(x) for x in token.split(':')]
+            secs = 0.0
+            for p in parts:
+                secs = secs * 60 + p
+            return max(0.0, secs)
+        return max(0.0, float(token))
+    except Exception:
+        return None
+
+
+def pick_control_device(req, last=None):
+    """控制/跳转目标设备：显式 device 优先，否则沿用最近一次投屏记录里的电视。"""
+    want = str((req or {}).get('device') or '').strip()
+    if want:
+        return pick_dlna_device(want)
+    last = last if isinstance(last, dict) else load_last_cast()
+    ctrl = str((last or {}).get('controlURL') or '')
+    host = str((last or {}).get('device') or '')
+    if ctrl.startswith('http://'):
+        return {
+            'name': str(last.get('deviceName') or host or '最近投屏设备'),
+            'host': host or (urllib.parse.urlparse(ctrl).hostname or ''),
+            'controlURL': ctrl,
+            'avTransportService': str(last.get('avService') or _DLNA_AVT_SVC),
+        }
+    return pick_dlna_device('')
+
+
 def pick_dlna_device(want=''):
     """从 SSDP 发现的 MediaRenderer 里选电视；want 只作设备名/主机/位置子串匹配（防 SSRF）。"""
     devs = dlna_discover()
@@ -2317,6 +2478,8 @@ def _auto_next_push(key, item, sess, ctx_snapshot, next_ep, delay):
             dur = int(next_ep.get('duration') or 0) or item_duration_seconds(next_id)
             newctx = {
                 'uid': int(ctx_snapshot.get('uid') or _default_uid()),
+                'display': next_ep.get('display') or next_ep.get('title') or '',
+                'position': 0,
                 'speaker': ctx_snapshot.get('speaker') or '',
                 'device': ctx_snapshot.get('device') or '',
                 'deviceName': ctx_snapshot.get('deviceName') or '',
@@ -3814,6 +3977,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 'controlURL': ctrl,
                 'avService': svc,
                 'title': out.get('title') or '',
+                'display': out.get('title') or '',
+                'position': float(start or 0),
                 'duration': item_duration_seconds(item),
                 'transcode': transcode,
                 'mode': opts['mode'],
@@ -3870,6 +4035,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 'controlURL': dev.get('controlURL') or '',
                 'avService': dev.get('avTransportService') or _DLNA_AVT_SVC,
                 'title': res.get('title') or '',
+                'display': res.get('display') or res.get('title') or '',
+                'position': float(res.get('start') or 0),
                 'episodeName': res.get('episodeName') or '',
                 'seriesName': res.get('seriesName') or '',
                 'season': res.get('season') or 0,
@@ -3926,8 +4093,88 @@ class Handler(http.server.BaseHTTPRequestHandler):
             access_log(self.client_address[0], 'POST', '/api/voice/cast', 502,
                        'query=%s err=%s' % (raw[:30], str(e)[:120]))
 
+    def _dlna_seek_info(self, req, last):
+        """跳转到指定时间：复用最近一次投屏记录（条目/电视/档位），重投到目标起点。"""
+        item = str(req.get('itemId') or (last or {}).get('itemId') or '').strip()
+        if not item:
+            raise VoiceCastError(404, '还没有投屏记录，请先投屏后再快进', 'no_cast')
+        ctx = None
+        if str((last or {}).get('itemId') or '') == item:
+            ctx = dict(last)
+        else:
+            hit = get_cast_context(item)
+            if hit:
+                ctx = dict(hit)
+        if not ctx or not str(ctx.get('controlURL') or '').startswith('http://'):
+            raise VoiceCastError(404, '没有找到该条目的投屏记录，请重新投屏', 'no_cast')
+        raw_pos = req.get('position')
+        raw_delta = req.get('delta')
+        if raw_pos is None and raw_delta is None:
+            raise VoiceCastError(400, '缺少 position 或 delta', 'bad_request')
+        curpos = current_cast_position(ctx)
+        relative = False
+        try:
+            if raw_pos is not None:
+                target = float(raw_pos)
+            else:
+                target = curpos + float(raw_delta)
+                relative = True
+        except Exception:
+            raise VoiceCastError(400, 'position/delta 不是有效秒数', 'bad_request')
+        dur = float(ctx.get('duration') or 0) or float(item_duration_seconds(item) or 0)
+        if target < 0:
+            target = 0.0
+        if dur > 0:
+            target = min(target, max(0.0, dur - 1.0))
+        opts = normalize_cast_options({
+            'mode': ctx.get('mode') or ('high' if _as_bool(ctx.get('transcode'), True) else 'direct'),
+            'audioTrack': ctx.get('audioTrack') or 0,
+            'subtitleMode': ctx.get('subtitleMode') or 'auto',
+            'subtitleTrack': ctx.get('subtitleTrack') or 0,
+        })
+        ctrl = str(ctx.get('controlURL') or '')
+        svc = str(ctx.get('avService') or _DLNA_AVT_SVC)
+        host = str(ctx.get('device') or urllib.parse.urlparse(ctrl).hostname or '')
+        base = str(ctx.get('streamBase') or DLNA_STREAM_BASE)
+        mark_cast_sessions_superseded(item, host)
+        dlna_send_play(ctrl, svc, item, start=target, transcode=bool(opts['transcode']),
+                       fallback_title=str(ctx.get('display') or ctx.get('title') or ''),
+                       opts=opts, base=base)
+        newctx = dict(ctx)
+        for k in ('itemId', 'ts', 'updatedAt'):
+            newctx.pop(k, None)
+        newctx['start'] = target
+        newctx['position'] = target
+        newctx['display'] = newctx.get('display') or ctx.get('title') or ''
+        newctx['lastAction'] = 'seek'
+        remember_cast_context(item, newctx)
+        try:
+            uid = int(newctx.get('uid') or _default_uid())
+            save_local_progress(uid, item, target, duration=dur or None, meta={
+                'title': newctx.get('title') or '',
+                'seriesName': newctx.get('seriesName') or '',
+                'season': newctx.get('season') or 0,
+                'episode': newctx.get('episode') or 0,
+                'speaker': newctx.get('speaker') or '',
+                'device': newctx.get('device') or '',
+                'source': 'seek',
+            })
+        except Exception as e:
+            sys.stderr.write('seek save progress failed: %s\n' % e)
+        dev_info = {'name': str(newctx.get('deviceName') or host or ''), 'host': host}
+        access_log(self.client_address[0], 'POST', '/api/dlna/control', 200,
+                   'Seek item=%s pos=%.1f (from=%.1f rel=%s) dev=%s' % (
+                       item, target, curpos, relative, dev_info['name']))
+        return {
+            'device': dev_info,
+            'itemId': item,
+            'position': round(float(target), 1),
+            'duration': int(dur or 0),
+            'display': str(newctx.get('display') or ''),
+        }
+
     def _dlna_control(self, req):
-        """已投屏电视的播放控制：暂停/继续/停止（AVTransport Pause/Play/Stop）。"""
+        """已投屏电视的播放控制：暂停/继续/停止/跳转；未指定设备时沿用最近一次投屏记录。"""
         act = str(req.get('action') or '').strip().lower()
         table = {
             'pause': ('Pause', '<InstanceID>0</InstanceID>'),
@@ -3936,13 +4183,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             'continue': ('Play', '<InstanceID>0</InstanceID><Speed>1</Speed>'),
             'stop': ('Stop', '<InstanceID>0</InstanceID>'),
         }
-        if act not in table:
-            self._json({'ok': False, 'error': '不支持的 action（支持 play/pause/resume/stop）',
+        if act not in table and act != 'seek':
+            self._json({'ok': False, 'error': '不支持的 action（支持 play/pause/resume/stop/seek）',
                         'code': 'bad_request'}, 400)
             return
-        soap_act, args = table[act]
         try:
-            dev = pick_dlna_device(str(req.get('device') or '').strip())
+            last = load_last_cast()
+            if act == 'seek':
+                info = self._dlna_seek_info(req, last)
+                self._json({'ok': True, 'action': 'seek',
+                            'device': info.get('device') or {},
+                            'itemId': info.get('itemId') or '',
+                            'position': info.get('position') or 0,
+                            'duration': info.get('duration') or 0,
+                            'display': info.get('display') or ''})
+                return
+            soap_act, args = table[act]
+            dev = pick_control_device(req, last)
             svc = dev.get('avTransportService') or _DLNA_AVT_SVC
             soap_call(dev.get('controlURL'), svc, soap_act, args)
             host = str(dev.get('host') or '')
@@ -3982,12 +4239,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             start = max(0.0, float(req_start))
         except Exception:
             start = 0.0
+        # DLNA 时间跳转：电视遥控器拖动进度条时通常重发 GET 并带
+        # TimeSeekRange.dlna.org: npt=<秒/时:分:秒>-，按该起点重启 ffmpeg。
+        header_seek = parse_dlna_time_seek(self.headers.get('TimeSeekRange.dlna.org'))
+        if header_seek is not None:
+            start = max(0.0, header_seek)
         # 老电视 DLNA 会对无时长流周期性断开重连且总带 start=0；
         # 同一 IP 短时间内重连同一条目，自动从上一次进度续播，避免从头开始。
         resumed = False
         with DLNA_RESUME_LOCK:
             prev = DLNA_RESUME.get((cli, item))
-        if start == 0 and prev and prev.get('end_ts') and 0 < now - prev['end_ts'] < 30:
+        if header_seek is None and start == 0 and prev and prev.get('end_ts') and 0 < now - prev['end_ts'] < 30:
             played = (prev['end_ts'] - prev['start_ts']
                       - float(prev.get('paused_total') or 0))
             if played > 15:
@@ -4018,6 +4280,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             'last_tick': now, 'position': start,
         }
         with DLNA_RESUME_LOCK:
+            old_sess = DLNA_RESUME.get((cli, item))
+            if (header_seek is not None and isinstance(old_sess, dict)
+                    and not old_sess.get('end_ts')):
+                old_sess['superseded'] = True
+                old_sess['stopped'] = True
             DLNA_RESUME[(cli, item)] = sess
 
         path, name = item_file_path(item)
@@ -4047,7 +4314,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'video/mpeg')
         self.send_header('Cache-Control', 'no-store')
-        self.send_header('Accept-Ranges', 'none')
+        self.send_header('transferMode.dlna.org', 'Streaming')
+        if dur > 0:
+            # 告知电视本流支持 DLNA 时间跳转（不是字节 Range），拖动进度条时按 npt 重连
+            self.send_header('X-AvailableSeekRange', '1 npt=0-%d' % int(dur))
+        if header_seek is not None:
+            if dur > 0:
+                self.send_header('TimeSeekRange.dlna.org',
+                                 'npt=%.3f-%.3f/%.3f' % (start, dur, dur))
+            else:
+                self.send_header('TimeSeekRange.dlna.org', 'npt=%.3f-' % start)
         self.send_header('Connection', 'close')
         self.close_connection = True
         self._cors()
@@ -4108,23 +4384,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 cur = DLNA_RESUME.get((cli, item))
                 if cur and cur.get('start_ts') == now:
                     cur['end_ts'] = ended
-            # 收尾进度：流自然播完或电视断开/停止时记录并回写
-            pos = float(start or 0)
-            try:
-                pos = session_position(sess, ended)
-                sess['position'] = pos
-                progress_tick(sess, pos, paused=bool(sess.get('stopped')),
-                              force_report=True, now=ended)
-            except Exception as e:
-                sys.stderr.write('final progress %s failed: %s\n' % (item, e))
-            # 整集自然播完：按剩余缓冲时长延迟后自动把下一集推到同一电视
-            try:
-                if maybe_auto_next(item, sess, ff_finished, pos):
-                    access_log(cli, 'AUTO-NEXT', '/dlna/' + item, 200,
-                               'queued ff_rc=%s pos=%.1f dur=%.1f' % (
-                                   ff_rc, pos, float(sess.get('duration') or 0)))
-            except Exception as e:
-                sys.stderr.write('auto-next schedule %s failed: %s\n' % (item, e))
+            # 收尾进度：流自然播完或电视断开/停止时记录并回写；
+            # 被新的跳转/重投取代的旧流不再回写，避免覆盖跳转后的进度。
+            if not sess.get('superseded'):
+                pos = float(start or 0)
+                try:
+                    pos = session_position(sess, ended)
+                    sess['position'] = pos
+                    progress_tick(sess, pos, paused=bool(sess.get('stopped')),
+                                  force_report=True, now=ended)
+                except Exception as e:
+                    sys.stderr.write('final progress %s failed: %s\n' % (item, e))
+                # 整集自然播完：按剩余缓冲时长延迟后自动把下一集推到同一电视
+                try:
+                    if maybe_auto_next(item, sess, ff_finished, pos):
+                        access_log(cli, 'AUTO-NEXT', '/dlna/' + item, 200,
+                                   'queued ff_rc=%s pos=%.1f dur=%.1f' % (
+                                       ff_rc, pos, float(sess.get('duration') or 0)))
+                except Exception as e:
+                    sys.stderr.write('auto-next schedule %s failed: %s\n' % (item, e))
             try:
                 proc.terminate()
             except Exception:
@@ -4138,9 +4416,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if err:
                 sys.stderr.write('dlna ffmpeg[%s]: %s\n' % (item, err[:600]))
         access_log(cli, 'GET', '/dlna/' + item, 200,
-                   'DLNA mode=%s atrack=%s sub=%s:%s burn=%s start=%.1f%s uid=%s' % (
+                   'DLNA mode=%s atrack=%s sub=%s:%s burn=%s start=%.1f%s uid=%s%s' % (
                        opts['mode'], atrack, opts['subtitleMode'], opts['subtitleTrack'],
-                       int(burn), start, ' RESUMED' if resumed else '', uid))
+                       int(burn), start, ' RESUMED' if resumed else '', uid,
+                       ' TIME_SEEK' if header_seek is not None else ''))
 
 
 def xml_escape(s):

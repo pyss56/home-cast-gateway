@@ -8,6 +8,7 @@ __pycache__/
 .env.*
 .voice_bindings.json
 .play_progress.json
+.last_cast.json
 access.log
 server.log
 .subcache/
