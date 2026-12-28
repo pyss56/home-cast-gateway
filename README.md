@@ -47,8 +47,8 @@
 
 | 位置 | media_server.py | index.html |
 |---|---|---|
-| 线上 NAS（Docker 容器 `home-cast-gateway`） | `6e0d395ebe249135f0fcb7f203de40e8`（已上线） | `073e96a09232331145975c67f3d385bc`（已上线） |
-| `src/` 工作副本 | `6e0d395ebe249135f0fcb7f203de40e8`（与线上一致） | `073e96a09232331145975c67f3d385bc`（与线上一致） |
+| 线上 NAS（Docker 容器 `home-cast-gateway`） | `58cd157fe6e45e26f0966964cf454300`（已上线） | `073e96a09232331145975c67f3d385bc`（已上线） |
+| `src/` 工作副本 | `58cd157fe6e45e26f0966964cf454300`（与线上一致） | `073e96a09232331145975c67f3d385bc`（与线上一致） |
 | `snapshots/` | `_live_media_server.py`（切 Jellyfin 前的线上备份）、`_media_server_current.py` | `_live_index.html`、`_index_current.html` |
 
 ## 部署
