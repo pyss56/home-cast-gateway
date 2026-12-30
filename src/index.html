@@ -116,6 +116,10 @@ a{color:inherit;text-decoration:none}
 .card:hover .play-hov{opacity:1}
 .play-circle{width:46px;height:46px;border-radius:50%;background:var(--accent);color:var(--on-accent);display:grid;place-items:center;font-size:19px;box-shadow:0 6px 20px rgba(0,0,0,.4)}
 .poster .badge{position:absolute;top:8px;left:8px;background:rgba(0,0,0,.72);border:1px solid rgba(255,255,255,.14);border-radius:6px;font-size:10px;padding:2px 7px;color:#dce6f8}
+/* 来源媒体库标签：左色条区分媒体库，海报右上角与续播条/详情共用 */
+.poster .lib-badge{position:absolute;top:8px;right:8px;max-width:calc(100% - 78px);background:rgba(0,0,0,.74);border:1px solid rgba(255,255,255,.14);border-left:3px solid var(--lib-c,var(--accent));border-radius:6px;font-size:10px;padding:2px 7px;color:#e8eefc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none}
+.resume-card .lib-badge,.chip.lib-chip-tag{display:inline-block;vertical-align:middle;margin-left:6px;padding:1px 6px;border-radius:5px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);border-left:2px solid var(--lib-c,var(--accent));font-size:10px;color:var(--muted);max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lib-badge:empty,.chip.lib-chip-tag:empty{display:none}
 .poster .prog{position:absolute;bottom:0;left:0;right:0;height:4px;background:rgba(128,128,128,.3)}
 .poster .prog i{display:block;height:100%;background:var(--accent)}
 .card .title{margin-top:8px;font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -657,7 +661,7 @@ const DEVICE_ID=(()=>{let v=localStorage.getItem('ugreen_web_devid');if(!v){v='u
 let cfg=Object.assign({baseUrl:'',prefix:'',username:'',password:'',demo:true,token:'',userId:'',serverName:''},
   (()=>{try{return JSON.parse(localStorage.getItem(CFG_KEY)||'{}');}catch(e){return {};}})());
 let progress=(()=>{try{return JSON.parse(localStorage.getItem(PROG_KEY)||'{}');}catch(e){return {};}})();
-let views=[], currentItems=[], currentCtx={view:'home',libraryId:null,libraryName:''}, searchTimer=null, filterLibId='';
+let views=[], currentItems=[], currentCtx={view:'home',libraryId:null,libraryName:''}, searchTimer=null, filterLibId='', libIndex={}, libIndexPromise=null, libIndexKey='';
 let diagResults=[];
 let playerState={item:null,episodes:null,epIndex:-1,seasonCtx:null,ms:null,hls:null,usingHls:false,mode:'direct',info:null,
   duration:0,tcStart:0,tcAt:0,pseudoFull:false,orient:'',_ctrlTimer:null,choiceStart:0};
@@ -978,7 +982,7 @@ function cardHtml(it){
   const type=it.Type==='Series'?'剧集':it.Type==='Episode'?'分集':'电影';
   return '<div class="card" data-id="'+it.Id+'" data-type="'+it.Type+'">'
     +'<div class="poster">'+posterHtml(it)+phHtml(it)
-    +'<span class="badge">'+type+'</span>'
+    +'<span class="badge">'+type+'</span>'+libTagHtml(it)
     +(pct>1?'<div class="prog"><i style="width:'+pct.toFixed(1)+'%"></i></div>':'')
     +'<div class="play-hov"><div class="play-circle">▶</div></div></div>'
     +'<div class="title">'+esc(it.Name)+'</div>'
@@ -992,7 +996,7 @@ function resumeCardHtml(it){
     +'<div class="thumb">'+(cfg.token&&(it.PrimaryImageTag||it.ImageTags?.Primary)
         ?'<img loading="lazy" src="'+mediaUrl('/Items/'+it.Id+'/Images/Backdrop','maxWidth=320')+'" onerror="this.style.display=\'none\'">':esc(it.SeriesName||it.Name||''))
     +'</div><div class="info"><div><div class="t">'+esc(it.SeriesName?it.SeriesName+' · '+it.Name:it.Name)+'</div>'
-    +'<div class="m">'+esc(it.SeriesName?'S'+(it.ParentIndexNumber||1)+'E'+(it.IndexNumber||1):(it.ProductionYear||''))+' · 已看 '+fmtTime(pos)+' / '+fmtTime(dur)+'</div></div>'
+    +'<div class="m">'+esc(it.SeriesName?'S'+(it.ParentIndexNumber||1)+'E'+(it.IndexNumber||1):(it.ProductionYear||''))+' · 已看 '+fmtTime(pos)+' / '+fmtTime(dur)+libTagHtml(it)+'</div></div>'
     +'<div class="bar"><i style="width:'+pct.toFixed(1)+'%"></i></div></div></div>';
 }
 function renderStatus(){
@@ -1033,6 +1037,44 @@ function renderLibFilter(){
 }
 function filterLibQuery(){return filterLibId?('&ParentId='+encodeURIComponent(filterLibId)):'';}
 function filterLibName(){return filterLibId?((views.find(v=>v.Id===filterLibId)||{}).Name||''):'';}
+const LIB_BADGE_COLORS=['#4dd0e1','#ffb74d','#81c784','#ba9cff','#f48fb1','#90caf9'];
+function libBadgeColor(name){let h=0;for(let i=0;i<(name||'').length;i++)h=(h*31+name.charCodeAt(i))>>>0;return LIB_BADGE_COLORS[h%LIB_BADGE_COLORS.length];}
+function itemLibName(itOrId){
+  const id=typeof itOrId==='object'?(itOrId&&itOrId.Id):itOrId;
+  const it=typeof itOrId==='object'?itOrId:(id?findItem(id):null);
+  return (it&&it._libName)||(id?libIndex[id]:'')||'';
+}
+function libTagHtml(it,cls){
+  const name=itemLibName(it);
+  const id=typeof it==='object'?(it&&it.Id):it;
+  if(!id)return '';
+  return '<span class="'+(cls||'lib-badge')+'" data-lib-tag="'+esc(id)+'"'+(name?' style="--lib-c:'+libBadgeColor(name)+'"':'')+'>'+esc(name)+'</span>';
+}
+function refreshLibTags(){
+  $$('[data-lib-tag]').forEach(el=>{
+    const name=itemLibName(el.dataset.libTag);
+    if(name){el.textContent=name;el.style.setProperty('--lib-c',libBadgeColor(name));}
+    else el.remove();
+  });
+}
+function tagItemsWithLib(items,name){
+  if(!name)return items||[];
+  (items||[]).forEach(it=>{if(it&&!it._libName)it._libName=name;});
+  return items||[];
+}
+function ensureLibIndex(){
+  if(cfg.demo||!cfg.token||!views.length)return Promise.resolve();
+  const key=(cfg.baseUrl||'')+'|'+(cfg.userId||'');
+  if(libIndexKey===key&&libIndexPromise)return libIndexPromise;
+  libIndexKey=key;libIndex={};
+  libIndexPromise=Promise.all(views.filter(v=>!['livetv','folders'].includes(v.CollectionType)).map(async v=>{
+    try{
+      const r=await api('/Users/'+cfg.userId+'/Items?ParentId='+v.Id+'&Recursive=true&IncludeItemTypes=Movie,Series,Episode&Limit=5000&ImageTypeLimit=0');
+      (r.Items||[]).forEach(it=>{libIndex[it.Id]=v.Name;});
+    }catch(e){}
+  })).then(()=>{refreshLibTags();});
+  return libIndexPromise;
+}
 function renderHome(data){
   const first=(data.latest&&data.latest[0])||(data.views&&data.items&&data.items[0]);
   let html='';
@@ -1055,7 +1097,7 @@ function renderHome(data){
   }
   if(data.views&&data.views.length){
     html+=data.views.map(v=>'<div class="section"><div class="section-head"><h2>'+esc(v.Name)+'</h2><span class="sub">'+(v.ChildCount!=null?v.ChildCount+' 项':'')+'</span></div>'
-      +'<div class="grid">'+((data.byView&&data.byView[v.Id])||[]).slice(0,12).map(cardHtml).join('')+'</div></div>').join('');
+      +'<div class="grid">'+tagItemsWithLib((data.byView&&data.byView[v.Id])||[],v.Name).slice(0,12).map(cardHtml).join('')+'</div></div>').join('');
   }
   if(!html)html=emptyHtml('媒体库为空','影视中心尚未刮削出条目，或当前账号没有可访问的媒体库。');
   $('#content').innerHTML=html;bindCards();
@@ -1107,9 +1149,14 @@ let demoData=buildDemo();
 async function loadHome(){
   if(cfg.demo){
     views=demoData.views;
-    const only=filterLibId?(demoData.byView[filterLibId]||[]):null;
-    const latest=only?only:[...demoData.movies.slice(0,6),demoData.series];
-    const resume=[demoData.movies[0],demoData.episodes[0]].map(it=>({...it,...(progress[it.Id]||{pos:900,duration:7200})}));
+    const demoLibOf={};
+    Object.entries(demoData.byView).forEach(([lid,arr])=>{
+      const nm=(demoData.views.find(v=>v.Id===lid)||{}).Name||'';
+      (arr||[]).forEach(it=>{demoLibOf[it.Id]=nm;});
+    });
+    const only=filterLibId?tagItemsWithLib(demoData.byView[filterLibId]||[],filterLibName()):null;
+    const latest=only?only:[...demoData.movies.slice(0,6),demoData.series].map(it=>({...it,_libName:demoLibOf[it.Id]||''}));
+    const resume=[demoData.movies[0],demoData.episodes[0]].map(it=>({...it,_libName:demoLibOf[it.Id]||'',...(progress[it.Id]||{pos:900,duration:7200})}));
     currentItems=only?[...only]:[...latest,...Object.values(demoIndex)];
     renderNav();
     renderHome({views:filterLibId?views.filter(v=>v.Id===filterLibId):views,
@@ -1128,15 +1175,18 @@ async function loadHome(){
     views=vs.Items||[];
     if(filterLibId&&!views.some(v=>v.Id===filterLibId))filterLibId='';
     const shownViews=filterLibId?views.filter(v=>v.Id===filterLibId):views;
+    const libName=filterLibName();
+    tagItemsWithLib(resume.Items,libName);tagItemsWithLib(latest.Items,libName);
     const byView={};
     await Promise.all(shownViews.map(async v=>{
-      try{const r=await api('/Users/'+u+'/Items?ParentId='+v.Id+'&Recursive=true&IncludeItemTypes=Movie,Series&Limit=24&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio&SortBy=DateCreated&SortOrder=Descending');byView[v.Id]=r.Items||[];}
+      try{const r=await api('/Users/'+u+'/Items?ParentId='+v.Id+'&Recursive=true&IncludeItemTypes=Movie,Series&Limit=24&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio&SortBy=DateCreated&SortOrder=Descending');byView[v.Id]=tagItemsWithLib(r.Items,v.Name);}
       catch(e){byView[v.Id]=[];}
     }));
     currentItems=[...shownViews,...(resume.Items||[]),...(latest.Items||[])];
     Object.values(byView).forEach(a=>currentItems.push(...a));
     renderNav();
     renderHome({views:shownViews,byView,latest:latest.Items||[],resume:(resume.Items||[]).filter(x=>!cfg.demo)});
+    ensureLibIndex();
   }catch(e){
     $('#content').innerHTML=emptyHtml('连接失败',e.message+'。请检查服务器地址、路径前缀，或运行「连接诊断」定位问题。');
   }
@@ -1146,7 +1196,7 @@ async function loadLibrary(libId,name){
   currentCtx={view:'lib',libraryId:libId,libraryName:name};
   renderNav();
   if(cfg.demo){
-    const items=demoData.byView[libId]||[];currentItems=items;
+    const items=tagItemsWithLib(demoData.byView[libId]||[],name);currentItems=items;
     $('#content').innerHTML='<div class="section-head"><h2>'+esc(name)+'</h2><span class="sub">'+items.length+' 项</span></div>'
       +(items.length?'<div class="grid">'+items.map(cardHtml).join('')+'</div>':emptyHtml('空媒体库','该媒体库暂无内容'));
     bindCards();return;
@@ -1154,17 +1204,17 @@ async function loadLibrary(libId,name){
   $('#content').innerHTML='<div style="padding:60px;text-align:center;color:var(--muted)"><div class="spinner"></div><div style="margin-top:14px">加载中…</div></div>';
   try{
     const r=await api('/Users/'+cfg.userId+'/Items?ParentId='+libId+'&Recursive=true&IncludeItemTypes=Movie,Series&Limit=300&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio&SortBy=SortName');
-    currentItems=r.Items||[];
+    currentItems=tagItemsWithLib(r.Items,name);
     $('#content').innerHTML='<div class="section-head"><h2>'+esc(name)+'</h2><span class="sub">'+currentItems.length+' 项</span></div>'
       +(currentItems.length?'<div class="grid">'+currentItems.map(cardHtml).join('')+'</div>':emptyHtml('空媒体库','该媒体库暂无内容'));
-    bindCards();
+    bindCards();ensureLibIndex();
   }catch(e){$('#content').innerHTML=emptyHtml('加载失败',e.message);}
 }
 async function loadSimpleView(view){
   currentCtx={view,libraryId:null,libraryName:''};renderNav();
   if(cfg.demo){
     const pool=filterLibId?(demoData.byView[filterLibId]||[]):null;
-    const items=pool?(view==='resume'?[]:pool):(view==='resume'?demoData.movies.slice(0,3):[...demoData.movies,...demoData.episodes.slice(0,2)]);
+    const items=tagItemsWithLib(pool?(view==='resume'?[]:pool):(view==='resume'?demoData.movies.slice(0,3):[...demoData.movies,...demoData.episodes.slice(0,2)]),filterLibName());
     currentItems=items;
     $('#content').innerHTML='<div class="section-head"><h2>'+(view==='resume'?'继续观看':'最近添加')+(filterLibName()?' · '+esc(filterLibName()):'')+'</h2></div>'
       +(view==='resume'?'<div class="resume-row">'+items.map(resumeCardHtml).join('')+'</div>':'<div class="grid">'+items.map(cardHtml).join('')+'</div>');
@@ -1176,10 +1226,10 @@ async function loadSimpleView(view){
     const r=view==='resume'
       ? await api('/Users/'+cfg.userId+'/Items/Resume?Limit=40&MediaTypes=Video'+libQ)
       : await api('/Users/'+cfg.userId+'/Items?Recursive=true&IncludeItemTypes=Movie,Series'+libQ+'&SortBy=DateCreated&SortOrder=Descending&Limit=60&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio');
-    currentItems=r.Items||[];
+    currentItems=tagItemsWithLib(r.Items,libName);
     $('#content').innerHTML='<div class="section-head"><h2>'+(view==='resume'?'继续观看':'最近添加')+(libName?' · '+esc(libName):'')+'</h2><span class="sub">'+currentItems.length+' 项</span></div>'
       +(currentItems.length?(view==='resume'?'<div class="resume-row">'+currentItems.map(resumeCardHtml).join('')+'</div>':'<div class="grid">'+currentItems.map(cardHtml).join('')+'</div>'):emptyHtml('暂无内容','当前没有匹配的条目'));
-    bindCards();
+    bindCards();ensureLibIndex();
   }catch(e){$('#content').innerHTML=emptyHtml('加载失败',e.message);}
 }
 function navigate(view,lib){
@@ -1191,7 +1241,7 @@ async function doSearch(q){
   if(!q.trim()){navigate('home');return;}
   if(cfg.demo){
     const pool=filterLibId?(demoData.byView[filterLibId]||[]):Object.values(demoIndex);
-    const items=pool.filter(x=>(x.Name||'').toLowerCase().includes(q.toLowerCase())||(x.SeriesName||'').toLowerCase().includes(q.toLowerCase()));
+    const items=tagItemsWithLib(pool.filter(x=>(x.Name||'').toLowerCase().includes(q.toLowerCase())||(x.SeriesName||'').toLowerCase().includes(q.toLowerCase())),filterLibName());
     currentItems=items;
     $('#content').innerHTML='<div class="section-head"><h2>搜索：'+esc(q)+(filterLibName()?' · '+esc(filterLibName()):'')+'</h2><span class="sub">'+items.length+' 项</span></div>'
       +(items.length?'<div class="grid">'+items.map(cardHtml).join('')+'</div>':emptyHtml('无结果','未找到匹配条目'));
@@ -1200,18 +1250,19 @@ async function doSearch(q){
   if(!cfg.token)return;
   try{
     const r=await api('/Users/'+cfg.userId+'/Items?SearchTerm='+encodeURIComponent(q)+'&Recursive=true&IncludeItemTypes=Movie,Series'+filterLibQuery()+'&Limit=80&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio');
-    currentItems=r.Items||[];
+    currentItems=tagItemsWithLib(r.Items,filterLibName());
     $('#content').innerHTML='<div class="section-head"><h2>搜索：'+esc(q)+(filterLibName()?' · '+esc(filterLibName()):'')+'</h2><span class="sub">'+currentItems.length+' 项</span></div>'
       +(currentItems.length?'<div class="grid">'+currentItems.map(cardHtml).join('')+'</div>':emptyHtml('无结果','未找到匹配条目'));
-    bindCards();
+    bindCards();ensureLibIndex();
   }catch(e){toast('搜索失败：'+e.message);}
 }
 
 /* ---------- Detail ---------- */
 async function openDetail(id){
   let it=findItem(id);if(!it){toast('未找到条目');return;}
+  const libName=itemLibName(it);
   if(!cfg.demo&&cfg.token){
-    try{it=await api('/Users/'+cfg.userId+'/Items/'+id+'?Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio,Path,DateCreated,MediaSources');currentItems.push(it);}catch(e){}
+    try{it=await api('/Users/'+cfg.userId+'/Items/'+id+'?Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio,Path,DateCreated,MediaSources');if(libName)it._libName=libName;currentItems.push(it);}catch(e){}
   }
   let seasons=[],episodes=[];
   if(it.Type==='Series'){
@@ -1237,9 +1288,10 @@ function renderDetail(){
   const {it,seasons,episodes,seasonId}=window._detailState;
   const rate=it.CommunityRating?'<span class="chip rate">★ '+Number(it.CommunityRating).toFixed(1)+'</span>':'';
   const tags=[it.ProductionYear,(it.Genres||[]).slice(0,3).join(' / '),it.Type==='Series'?'剧集':'电影'].filter(Boolean).map(x=>'<span class="chip">'+esc(x)+'</span>').join('');
+  const libTag=libTagHtml(it,'chip lib-chip-tag');
   let html='<div class="modal-head"><h3>'+esc(it.Name)+'</h3><button class="x" data-close="detailOverlay">✕</button></div>'
     +'<div class="detail-top"><div class="detail-poster">'+posterHtml(it,true)+phHtml(it)+'</div>'
-    +'<div class="detail-meta"><h2>'+esc(it.Name)+'</h2><div class="tags">'+rate+tags+'</div>'
+    +'<div class="detail-meta"><h2>'+esc(it.Name)+'</h2><div class="tags">'+rate+tags+libTag+'</div>'
     +'<div class="desc">'+esc(it.Overview||'暂无简介')+'</div>'
     +'<div style="display:flex;gap:10px;flex-wrap:wrap">'
     +(it.Type!=='Series'?'<button class="btn primary" id="dPlay">▶ 播放</button>':(episodes.length?'<button class="btn primary" id="dPlay">▶ 播放 '+esc(episodes[0].Name)+'</button>':''))
