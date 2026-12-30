@@ -304,6 +304,7 @@ button.ctrl{display:inline-flex;align-items:center;justify-content:center;gap:5p
 .lib-chip{flex:0 0 auto;padding:7px 14px;border-radius:20px;background:var(--panel);border:1px solid var(--line);font-size:12px;color:var(--muted);white-space:nowrap;cursor:pointer}
 .lib-chip.active{background:var(--accent);color:var(--on-accent);border-color:transparent;font-weight:700}
 .lib-filter-label{flex:0 0 auto;font-size:12px;color:var(--dim);white-space:nowrap}
+.lib-filter-sep{flex:0 0 auto;width:1px;height:18px;background:var(--line);margin:0 4px}
 
 /* 手机端：底部导航 + 全宽内容 */
 @media(max-width:860px){
@@ -437,7 +438,25 @@ button.ctrl{display:inline-flex;align-items:center;justify-content:center;gap:5p
       浏览器<b>零凭据、打开即用</b>，直链也不再携带 <code>api_key</code>。MKV+DTS/HEVC 由 <b>N100 QSV</b> 转 H.264/AAC 播放。
     </div>
     <div class="field" style="margin-bottom:12px">
-      <label>媒体服务器配置</label>
+      <label>多服务器管理（按服务器编码，支持同协议多台）</label>
+      <div id="srvList" style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px"></div>
+      <div class="cfg-grid">
+        <input id="srvCode" placeholder="服务器编码，如 Jellyfin / 客厅JF" autocomplete="off">
+        <select id="srvProtocol"><option value="jellyfin">Jellyfin</option><option value="ugreen">绿联影音中心（Emby 兼容）</option></select>
+        <input id="srvUrl" placeholder="服务器 URL" autocomplete="off">
+        <input id="srvUser" placeholder="账号 / 用户名" autocomplete="username">
+        <input id="srvPass" type="password" placeholder="密码" autocomplete="new-password">
+      </div>
+      <input id="srvApiKey" type="password" style="margin-top:8px" placeholder="Jellyfin API Key（与密码二选一）" autocomplete="off">
+      <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">
+        <button class="btn primary" id="btnSrvSave">保存服务器</button>
+        <button class="btn" id="btnSrvReset">清空表单</button>
+        <span id="srvMsg" style="font-size:12px;color:var(--muted)"></span>
+      </div>
+      <div class="hint">每种协议只有一台时可用协议名（如 <code>Jellyfin</code>）作为编码；多台时必须各自唯一编码。密码与 API Key 只写不回显，留空沿用已保存值。保存/删除/设为默认后后端自动重启。</div>
+    </div>
+    <div class="field" style="margin-bottom:12px">
+      <label>默认媒体服务器（旧表单）</label>
       <div class="cfg-grid">
         <select id="cfgMode">
           <option value="jellyfin">Jellyfin</option>
@@ -661,7 +680,7 @@ const DEVICE_ID=(()=>{let v=localStorage.getItem('ugreen_web_devid');if(!v){v='u
 let cfg=Object.assign({baseUrl:'',prefix:'',username:'',password:'',demo:true,token:'',userId:'',serverName:''},
   (()=>{try{return JSON.parse(localStorage.getItem(CFG_KEY)||'{}');}catch(e){return {};}})());
 let progress=(()=>{try{return JSON.parse(localStorage.getItem(PROG_KEY)||'{}');}catch(e){return {};}})();
-let views=[], currentItems=[], currentCtx={view:'home',libraryId:null,libraryName:''}, searchTimer=null, filterLibId='', libIndex={}, libIndexPromise=null, libIndexKey='';
+let views=[], currentItems=[], currentCtx={view:'home',libraryId:null,libraryName:''}, searchTimer=null, filterLibId='', libIndex={}, libIndexPromise=null, libIndexKey='', scriptServers=[], serverFilter='', currentServerCode='';
 let diagResults=[];
 let playerState={item:null,episodes:null,epIndex:-1,seasonCtx:null,ms:null,hls:null,usingHls:false,mode:'direct',info:null,
   duration:0,tcStart:0,tcAt:0,pseudoFull:false,orient:'',_ctrlTimer:null,choiceStart:0};
@@ -895,6 +914,8 @@ async function bootstrap(){
     cfg.baseUrl='';cfg.prefix='';cfg.demo=false;
     cfg.token='server-managed'; // 占位标记：真实 token 由后端注入，浏览器不持有
     cfg.userId=j.userId||'';cfg.serverName=j.serverName||'';cfg.username=j.username||'';
+    scriptServers=Array.isArray(j.servers)?j.servers:[];
+    if(serverFilter&&!scriptServers.some(x=>x.code===serverFilter))serverFilter='';
     saveCfg();
     // 合并 NAS 本地进度（Web 与电视投屏共用同一份，不依赖浏览器 localStorage）
     try{
@@ -946,6 +967,25 @@ function mediaUrl(path,extra){
   const sep=u.indexOf('?')>=0?'&':'?';
   return u+(extra?sep+extra:'');
 }
+function serverParam(it){
+  const code=(it&&it._serverCode)||currentServerCode||serverFilter||'';
+  return code?('server='+encodeURIComponent(code)):'';
+}
+function withServer(url,it){
+  const sp=serverParam(it);
+  if(!sp)return url;
+  return url+(url.indexOf('?')>=0?'&':'?')+sp;
+}
+function activeServerCodes(){
+  if(serverFilter)return [serverFilter];
+  return scriptServers.length?scriptServers.map(x=>x.code):[''];
+}
+async function queryServers(fn){
+  return Promise.all(activeServerCodes().map(async code=>{
+    try{return {code,data:await fn(code),err:null};}
+    catch(e){return {code,data:null,err:e};}
+  }));
+}
 function absUrl(path){
   if(/^https?:\/\//i.test(path))return path;
   if(path.startsWith('/')){
@@ -957,6 +997,8 @@ function absUrl(path){
 async function api(path,opt={}){
   const url=apiBase()+path+(opt.query?('?'+opt.query):'');
   const headers=Object.assign({'X-Emby-Authorization':authHeader(opt.withUser!==false)},opt.headers||{});
+  const sc=opt.server||currentServerCode||serverFilter;
+  if(sc&&!headers['X-Upstream-Code'])headers['X-Upstream-Code']=sc;
   let body=opt.body;
   if(body&&typeof body==='object'&&!(body instanceof FormData)){headers['Content-Type']='application/json';body=JSON.stringify(body);}
   const r=await fetch(url,{method:opt.method||'GET',headers,body,signal:opt.signal});
@@ -1017,10 +1059,27 @@ function renderNav(){
 }
 function renderLibFilter(){
   const chips=$('#libChips');if(!chips)return;
-  chips.innerHTML='<span class="lib-filter-label">媒体库筛选</span>'
+  const servers=scriptServers.length?scriptServers:[{code:'Jellyfin',protocol:'jellyfin'}];
+  chips.innerHTML='<span class="lib-filter-label">服务器</span>'
+    +'<button class="lib-chip '+(!serverFilter?'active':'')+'" data-serverfilter="">全部</button>'
+    +servers.map(sv=>'<button class="lib-chip '+(serverFilter===sv.code?'active':'')+'" data-serverfilter="'+esc(sv.code)+'">'
+      +esc(sv.code)+'</button>').join('')
+    +'<span class="lib-filter-sep"></span>'
+    +'<span class="lib-filter-label">媒体库</span>'
     +'<button class="lib-chip '+(!filterLibId?'active':'')+'" data-libfilter="">全部</button>'
     +views.map(v=>'<button class="lib-chip '+(filterLibId===v.Id?'active':'')+'" data-libfilter="'+esc(v.Id)+'">'
       +(v.CollectionType==='tvshows'?'▤ ':v.CollectionType==='movies'?'▣ ':'◫ ')+esc(v.Name)+'</button>').join('');
+  $$('#libChips [data-serverfilter]').forEach(b=>b.onclick=()=>{
+    serverFilter=b.dataset.serverfilter||'';currentServerCode='';
+    renderLibFilter();
+    const q=($('#searchInput').value||'').trim();
+    if(currentCtx.view==='lib'){
+      const v=views.find(x=>x.Id===filterLibId)||{};
+      loadLibrary(filterLibId,v.Name||'媒体库');
+    }else if(q)doSearch(q);
+    else if(currentCtx.view==='resume'||currentCtx.view==='latest')loadSimpleView(currentCtx.view);
+    else loadHome();
+  });
   $$('#libChips [data-libfilter]').forEach(b=>b.onclick=()=>{
     filterLibId=b.dataset.libfilter||'';
     if(currentCtx.view==='lib'){
@@ -1042,7 +1101,7 @@ function libBadgeColor(name){let h=0;for(let i=0;i<(name||'').length;i++)h=(h*31
 function itemLibName(itOrId){
   const id=typeof itOrId==='object'?(itOrId&&itOrId.Id):itOrId;
   const it=typeof itOrId==='object'?itOrId:(id?findItem(id):null);
-  return (it&&it._libName)||(id?libIndex[id]:'')||'';
+  return (it&&(it._serverCode||it._libName))||(id?libIndex[id]:'')||'';
 }
 function libTagHtml(it,cls){
   const name=itemLibName(it);
@@ -1059,7 +1118,11 @@ function refreshLibTags(){
 }
 function tagItemsWithLib(items,name){
   if(!name)return items||[];
-  (items||[]).forEach(it=>{if(it&&!it._libName)it._libName=name;});
+  (items||[]).forEach(it=>{if(it&&!it._serverCode&&!it._libName)it._libName=name;});
+  return items||[];
+}
+function tagServer(items,code){
+  (items||[]).forEach(it=>{if(it)it._serverCode=code;});
   return items||[];
 }
 function ensureLibIndex(){
@@ -1075,31 +1138,41 @@ function ensureLibIndex(){
   })).then(()=>{refreshLibTags();});
   return libIndexPromise;
 }
+function renderBlockHTML(block,showResume){
+  let h='';
+  if(showResume&&block.resume&&block.resume.length){
+    h+='<div class="section"><div class="section-head"><h2>继续观看</h2><span class="sub">'+block.resume.length+' 项</span></div><div class="resume-row">'+block.resume.map(resumeCardHtml).join('')+'</div></div>';
+  }
+  if(block.latest&&block.latest.length){
+    h+='<div class="section"><div class="section-head"><h2>最近添加</h2></div><div class="grid">'+block.latest.slice(0,18).map(cardHtml).join('')+'</div></div>';
+  }
+  if(block.views&&block.views.length){
+    h+=block.views.map(v=>'<div class="section"><div class="section-head"><h2>'+esc(v.Name)+'</h2><span class="sub">'+(v.ChildCount!=null?v.ChildCount+' 项':'')+'</span></div>'
+      +'<div class="grid">'+tagItemsWithLib((block.byView&&block.byView[v.Id])||[],v.Name).slice(0,12).map(cardHtml).join('')+'</div></div>').join('');
+  }
+  return h;
+}
 function renderHome(data){
   const first=(data.latest&&data.latest[0])||(data.views&&data.items&&data.items[0]);
   let html='';
   if(first){
     const heroImg=(cfg.token&&(first.PrimaryImageTag||first.ImageTags?.Primary))?mediaUrl('/Items/'+first.Id+'/Images/Backdrop','maxWidth=1400'):'';
     html+='<div class="hero">'+(heroImg?'<div class="bg" style="background-image:url(\''+heroImg+'\')"></div>':'<div class="bg"></div>')
-      +'<div class="fade"></div><div class="info"><div class="tag">绿联影视中心 · Web</div>'
+      +'<div class="fade"></div><div class="info"><div class="tag">'+(first._serverCode?esc(first._serverCode)+' · Web':'绿联影视中心 · Web')+'</div>'
       +'<h1>'+esc(first.Name)+'</h1>'
       +'<div class="meta"><span>'+(first.ProductionYear||'')+'</span>'+(first.CommunityRating?'<span>★ '+Number(first.CommunityRating).toFixed(1)+'</span>':'')
       +'<span>'+(first.Type==='Series'?'剧集':'电影')+'</span>'+(first.Genres&&first.Genres[0]?'<span>'+esc(first.Genres[0])+'</span>':'')+'</div>'
-      +'<div class="desc">'+esc(first.Overview||'由绿联影视中心提供的媒体库，支持海报墙浏览与在线播放。')+'</div>'
+      +'<div class="desc">'+esc(first.Overview||'由媒体服务器提供的媒体库，支持海报墙浏览与在线播放。')+'</div>'
       +'<div class="actions"><button class="btn primary" data-play="'+first.Id+'">▶ 立即播放</button>'
       +'<button class="btn" data-detail="'+first.Id+'">详情</button></div></div></div>';
   }
-  if(data.resume&&data.resume.length){
-    html+='<div class="section"><div class="section-head"><h2>继续观看</h2><span class="sub">'+data.resume.length+' 项</span></div><div class="resume-row">'+data.resume.map(resumeCardHtml).join('')+'</div></div>';
+  if(data.serverBlocks&&data.serverBlocks.length>1){
+    html+=data.serverBlocks.map(b=>'<div class="section"><div class="section-head"><h2>服务器 · '+esc(b.code)+'</h2><span class="sub">'
+      +esc((scriptServers.find(x=>x.code===b.code)||{}).protocol||'')+' · '+b.code+'</span></div></div>'+renderBlockHTML(b,true)).join('');
+  }else{
+    html+=renderBlockHTML(data.serverBlocks?data.serverBlocks[0]||{}:data,true);
   }
-  if(data.latest&&data.latest.length){
-    html+='<div class="section"><div class="section-head"><h2>最近添加</h2></div><div class="grid">'+data.latest.slice(0,18).map(cardHtml).join('')+'</div></div>';
-  }
-  if(data.views&&data.views.length){
-    html+=data.views.map(v=>'<div class="section"><div class="section-head"><h2>'+esc(v.Name)+'</h2><span class="sub">'+(v.ChildCount!=null?v.ChildCount+' 项':'')+'</span></div>'
-      +'<div class="grid">'+tagItemsWithLib((data.byView&&data.byView[v.Id])||[],v.Name).slice(0,12).map(cardHtml).join('')+'</div></div>').join('');
-  }
-  if(!html)html=emptyHtml('媒体库为空','影视中心尚未刮削出条目，或当前账号没有可访问的媒体库。');
+  if(!html)html=emptyHtml('媒体库为空','媒体服务器尚未刮削出条目，或当前账号没有可访问的媒体库。');
   $('#content').innerHTML=html;bindCards();
 }
 function emptyHtml(title,desc){
@@ -1107,9 +1180,9 @@ function emptyHtml(title,desc){
     +(cfg.demo?'<button class="btn primary" id="emptyCfg">连接后端服务</button>':'<button class="btn" id="emptyDiag">运行连接诊断</button>')+'</div>';
 }
 function bindCards(){
-  $$('[data-play]').forEach(b=>b.onclick=e=>{e.stopPropagation();const it=findItem(b.dataset.play);if(it&&it.Type!=='Series')playItem(it);else if(it)openDetail(it.Id);});
-  $$('[data-detail]').forEach(b=>b.onclick=e=>{e.stopPropagation();openDetail(b.dataset.detail);});
-  $$('.card,.resume-card').forEach(c=>c.onclick=()=>{const it=findItem(c.dataset.id);if(it)openDetail(it.Id);});
+  $$('[data-play]').forEach(b=>b.onclick=e=>{e.stopPropagation();const it=findItem(b.dataset.play);if(it){if(it._serverCode)currentServerCode=it._serverCode;if(it.Type!=='Series')playItem(it);else openDetail(it.Id);}});
+  $$('[data-detail]').forEach(b=>b.onclick=e=>{e.stopPropagation();const it=findItem(b.dataset.detail);if(it&&it._serverCode)currentServerCode=it._serverCode;openDetail(b.dataset.detail);});
+  $$('.card,.resume-card').forEach(c=>c.onclick=()=>{const it=findItem(c.dataset.id);if(it){if(it._serverCode)currentServerCode=it._serverCode;openDetail(it.Id);}});
   const ec=$('#emptyCfg');if(ec)ec.onclick=openCfg;
   const ed=$('#emptyDiag');if(ed)ed.onclick=openDiag;
 }
@@ -1147,6 +1220,7 @@ function buildDemo(){
 }
 let demoData=buildDemo();
 async function loadHome(){
+  currentServerCode='';
   if(cfg.demo){
     views=demoData.views;
     const demoLibOf={};
@@ -1167,31 +1241,44 @@ async function loadHome(){
   try{
     const u=cfg.userId;
     const libQ=filterLibQuery();
-    const [vs,resume,latest]=await Promise.all([
-      api('/Users/'+u+'/Views'),
-      api('/Users/'+u+'/Items/Resume?Limit=20&MediaTypes=Video'+libQ).catch(()=>({Items:[]})),
-      api('/Users/'+u+'/Items?Recursive=true&IncludeItemTypes=Movie,Series'+libQ+'&SortBy=DateCreated&SortOrder=Descending&Limit=18&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio').catch(()=>({Items:[]}))
-    ]);
-    views=vs.Items||[];
+    const blocks=await queryServers(async code=>{
+      const opt={server:code};
+      const [vs,resume,latest]=await Promise.all([
+        api('/Users/'+u+'/Views',opt),
+        api('/Users/'+u+'/Items/Resume?Limit=20&MediaTypes=Video'+libQ,opt).catch(()=>({Items:[]})),
+        api('/Users/'+u+'/Items?Recursive=true&IncludeItemTypes=Movie,Series'+libQ+'&SortBy=DateCreated&SortOrder=Descending&Limit=18&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio',opt).catch(()=>({Items:[]}))
+      ]);
+      const allViews=vs.Items||[];
+      const shownViews=filterLibId?(allViews.some(v=>v.Id===filterLibId)?allViews.filter(v=>v.Id===filterLibId):[]):allViews;
+      const libName=filterLibName();
+      tagItemsWithLib(resume.Items,libName);tagItemsWithLib(latest.Items,libName);
+      tagServer(resume.Items,code);tagServer(latest.Items,code);
+      const byView={};
+      await Promise.all(shownViews.map(async v=>{
+        try{const r=await api('/Users/'+u+'/Items?ParentId='+v.Id+'&Recursive=true&IncludeItemTypes=Movie,Series&Limit=24&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio&SortBy=DateCreated&SortOrder=Descending',opt);
+          byView[v.Id]=tagServer(tagItemsWithLib(r.Items,v.Name),code);}
+        catch(e){byView[v.Id]=[];}
+      }));
+      return {code,views:shownViews,byView,latest:tagServer(latest.Items||[],code),resume:tagServer(resume.Items||[],code)};
+    });
+    const okBlocks=blocks.filter(b=>b.data);
+    const navBlock=okBlocks.find(b=>b.code===(serverFilter||scriptServers[0]&&scriptServers[0].code))||okBlocks[0]||{data:{views:[]}};
+    views=navBlock.data.views||[];
     if(filterLibId&&!views.some(v=>v.Id===filterLibId))filterLibId='';
-    const shownViews=filterLibId?views.filter(v=>v.Id===filterLibId):views;
-    const libName=filterLibName();
-    tagItemsWithLib(resume.Items,libName);tagItemsWithLib(latest.Items,libName);
-    const byView={};
-    await Promise.all(shownViews.map(async v=>{
-      try{const r=await api('/Users/'+u+'/Items?ParentId='+v.Id+'&Recursive=true&IncludeItemTypes=Movie,Series&Limit=24&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio&SortBy=DateCreated&SortOrder=Descending');byView[v.Id]=tagItemsWithLib(r.Items,v.Name);}
-      catch(e){byView[v.Id]=[];}
-    }));
-    currentItems=[...shownViews,...(resume.Items||[]),...(latest.Items||[])];
-    Object.values(byView).forEach(a=>currentItems.push(...a));
+    const serverBlocks=okBlocks.map(b=>b.data);
+    const allLatest=serverBlocks.flatMap(b=>b.latest||[]);
+    const allResume=serverBlocks.flatMap(b=>b.resume||[]);
+    currentItems=[...views,...allLatest,...allResume];
+    serverBlocks.forEach(b=>Object.values(b.byView||{}).forEach(a=>currentItems.push(...a)));
     renderNav();
-    renderHome({views:shownViews,byView,latest:latest.Items||[],resume:(resume.Items||[]).filter(x=>!cfg.demo)});
+    renderHome({views,serverBlocks,latest:allLatest,resume:allResume});
     ensureLibIndex();
   }catch(e){
     $('#content').innerHTML=emptyHtml('连接失败',e.message+'。请检查服务器地址、路径前缀，或运行「连接诊断」定位问题。');
   }
 }
 async function loadLibrary(libId,name){
+  currentServerCode='';
   filterLibId=libId;
   currentCtx={view:'lib',libraryId:libId,libraryName:name};
   renderNav();
@@ -1203,14 +1290,18 @@ async function loadLibrary(libId,name){
   }
   $('#content').innerHTML='<div style="padding:60px;text-align:center;color:var(--muted)"><div class="spinner"></div><div style="margin-top:14px">加载中…</div></div>';
   try{
-    const r=await api('/Users/'+cfg.userId+'/Items?ParentId='+libId+'&Recursive=true&IncludeItemTypes=Movie,Series&Limit=300&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio&SortBy=SortName');
-    currentItems=tagItemsWithLib(r.Items,name);
+    const parts=await queryServers(async code=>{
+      const r=await api('/Users/'+cfg.userId+'/Items?ParentId='+libId+'&Recursive=true&IncludeItemTypes=Movie,Series&Limit=300&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio&SortBy=SortName',{server:code});
+      return tagServer(tagItemsWithLib(r.Items,name),code);
+    });
+    currentItems=parts.flatMap(p=>p.data||[]);
     $('#content').innerHTML='<div class="section-head"><h2>'+esc(name)+'</h2><span class="sub">'+currentItems.length+' 项</span></div>'
       +(currentItems.length?'<div class="grid">'+currentItems.map(cardHtml).join('')+'</div>':emptyHtml('空媒体库','该媒体库暂无内容'));
     bindCards();ensureLibIndex();
   }catch(e){$('#content').innerHTML=emptyHtml('加载失败',e.message);}
 }
 async function loadSimpleView(view){
+  currentServerCode='';
   currentCtx={view,libraryId:null,libraryName:''};renderNav();
   if(cfg.demo){
     const pool=filterLibId?(demoData.byView[filterLibId]||[]):null;
@@ -1223,21 +1314,26 @@ async function loadSimpleView(view){
   $('#content').innerHTML='<div style="padding:60px;text-align:center;color:var(--muted)"><div class="spinner"></div></div>';
   try{
     const libQ=filterLibQuery(), libName=filterLibName();
-    const r=view==='resume'
-      ? await api('/Users/'+cfg.userId+'/Items/Resume?Limit=40&MediaTypes=Video'+libQ)
-      : await api('/Users/'+cfg.userId+'/Items?Recursive=true&IncludeItemTypes=Movie,Series'+libQ+'&SortBy=DateCreated&SortOrder=Descending&Limit=60&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio');
-    currentItems=tagItemsWithLib(r.Items,libName);
+    const parts=await queryServers(async code=>{
+      const opt={server:code};
+      const r=view==='resume'
+        ? await api('/Users/'+cfg.userId+'/Items/Resume?Limit=40&MediaTypes=Video'+libQ,opt)
+        : await api('/Users/'+cfg.userId+'/Items?Recursive=true&IncludeItemTypes=Movie,Series'+libQ+'&SortBy=DateCreated&SortOrder=Descending&Limit=60&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio',opt);
+      return tagServer(tagItemsWithLib(r.Items,libName),code);
+    });
+    currentItems=parts.flatMap(p=>p.data||[]);
     $('#content').innerHTML='<div class="section-head"><h2>'+(view==='resume'?'继续观看':'最近添加')+(libName?' · '+esc(libName):'')+'</h2><span class="sub">'+currentItems.length+' 项</span></div>'
       +(currentItems.length?(view==='resume'?'<div class="resume-row">'+currentItems.map(resumeCardHtml).join('')+'</div>':'<div class="grid">'+currentItems.map(cardHtml).join('')+'</div>'):emptyHtml('暂无内容','当前没有匹配的条目'));
     bindCards();ensureLibIndex();
   }catch(e){$('#content').innerHTML=emptyHtml('加载失败',e.message);}
 }
 function navigate(view,lib){
-  if(view==='home'){filterLibId='';currentCtx={view:'home',libraryId:null,libraryName:''};renderNav();loadHome();}
+  if(view==='home'){filterLibId='';currentServerCode='';currentCtx={view:'home',libraryId:null,libraryName:''};renderNav();loadHome();}
   else if(view==='lib')loadLibrary(lib,(views.find(v=>v.Id===lib)||{}).Name||'媒体库');
   else loadSimpleView(view);
 }
 async function doSearch(q){
+  currentServerCode='';
   if(!q.trim()){navigate('home');return;}
   if(cfg.demo){
     const pool=filterLibId?(demoData.byView[filterLibId]||[]):Object.values(demoIndex);
@@ -1249,8 +1345,11 @@ async function doSearch(q){
   }
   if(!cfg.token)return;
   try{
-    const r=await api('/Users/'+cfg.userId+'/Items?SearchTerm='+encodeURIComponent(q)+'&Recursive=true&IncludeItemTypes=Movie,Series'+filterLibQuery()+'&Limit=80&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio');
-    currentItems=tagItemsWithLib(r.Items,filterLibName());
+    const parts=await queryServers(async code=>{
+      const r=await api('/Users/'+cfg.userId+'/Items?SearchTerm='+encodeURIComponent(q)+'&Recursive=true&IncludeItemTypes=Movie,Series'+filterLibQuery()+'&Limit=80&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio',{server:code});
+      return tagServer(tagItemsWithLib(r.Items,filterLibName()),code);
+    });
+    currentItems=parts.flatMap(p=>p.data||[]);
     $('#content').innerHTML='<div class="section-head"><h2>搜索：'+esc(q)+(filterLibName()?' · '+esc(filterLibName()):'')+'</h2><span class="sub">'+currentItems.length+' 项</span></div>'
       +(currentItems.length?'<div class="grid">'+currentItems.map(cardHtml).join('')+'</div>':emptyHtml('无结果','未找到匹配条目'));
     bindCards();ensureLibIndex();
@@ -1663,7 +1762,7 @@ async function openPlayerEntry(it){
     playerState.duration=fileDuration(it,ms);
     updateTimeline();
     // 绿联直链：小写 /videos/{id}/stream.mp4；同源后端注入鉴权，URL 不带 api_key
-    const streamUrl=mediaUrl('/videos/'+it.Id+'/stream.mp4');
+    const streamUrl=withServer(mediaUrl('/videos/'+it.Id+'/stream.mp4'),it);
     playerState.directUrl=streamUrl;
     const streams=(ms&&ms.MediaStreams)||[];
     const vCodec=(streams.find(s=>s.Type==='Video')||{}).Codec||'';
@@ -1729,7 +1828,7 @@ function extBaseUrl(){
 function directStreamUrl(){
   const it=playerState.item;if(!it)return '';
   // 后端按 .env 注入鉴权，直链不含 api_key（不泄露凭据）；公网鉴权开启时附带媒体令牌
-  return withMediaToken(extBaseUrl()+'/videos/'+encodeURIComponent(it.Id)+'/stream.mp4');
+  return withMediaToken(withServer(extBaseUrl()+'/videos/'+encodeURIComponent(it.Id)+'/stream.mp4',it));
 }
 function seasonPlaylistUrl(){
   const it=playerState.item,sc=playerState.seasonCtx;
@@ -1979,7 +2078,7 @@ function showPlayerMsg(title,desc){
 }
 function transcodeUrl(it,quality,start){
   const q=quality||curQuality();
-  return apiBase()+'/transcode/'+encodeURIComponent(it.Id)+'?quality='+q+(start>0?'&start='+Math.floor(start):'');
+  return withServer(apiBase()+'/transcode/'+encodeURIComponent(it.Id)+'?quality='+q+(start>0?'&start='+Math.floor(start):''),it);
 }
 async function playWithTranscode(start){
   const it=playerState.item,v=$('#video');
@@ -2012,7 +2111,7 @@ async function playDirect(){
   const it=playerState.item,v=$('#video');
   if(!it||cfg.demo)return;
   v.pause();
-  const url=apiBase()+'/videos/'+encodeURIComponent(it.Id)+'/stream.mp4';
+  const url=withServer(apiBase()+'/videos/'+encodeURIComponent(it.Id)+'/stream.mp4',it);
   playerState.directUrl=url;playerState.mode='direct';playerState.tcStart=0;playerState.tcAt=0;updateTimeline();
   $('#playerMsg').classList.remove('show');$('#playerLoading').style.display='flex';$('#playerLoadingText').textContent='正在加载原画直连流…';
   const info=playerState.info||{};
@@ -2188,9 +2287,64 @@ async function loadUpstreamForm(){
     upstreamCfg=j;
     $('#cfgMode').value=j.mode==='ugreen'?'ugreen':'jellyfin';
     fillUpstreamProfile($('#cfgMode').value);
+    renderServerRows();
   }catch(e){
     $('#cfgUpstreamMsg').textContent='配置读取失败：'+e.message;
   }
+}
+let editingServerCode='';
+function renderServerRows(){
+  const box=$('#srvList');if(!box)return;
+  const list=(upstreamCfg&&upstreamCfg.servers)||[];
+  box.innerHTML=list.map(sv=>'<div style="display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:8px;background:var(--panel);border:1px solid var(--line);font-size:12px">'
+    +'<b style="color:var(--accent)">'+esc(sv.code)+'</b>'
+    +'<span style="color:var(--dim)">'+esc(sv.protocol)+'</span>'
+    +'<span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)">'+esc(sv.url)+'</span>'
+    +(sv.isDefault?'<span class="chip" style="font-size:10px">默认</span>':'')
+    +'<button class="btn" data-srv-edit="'+esc(sv.code)+'" style="padding:4px 8px;font-size:11px">编辑</button>'
+    +(sv.isDefault?'':'<button class="btn" data-srv-default="'+esc(sv.code)+'" style="padding:4px 8px;font-size:11px">设默认</button>')
+    +(list.length>1?'<button class="btn" data-srv-del="'+esc(sv.code)+'" style="padding:4px 8px;font-size:11px">删除</button>':'')
+    +'</div>').join('')||'<div style="font-size:12px;color:var(--dim)">暂无服务器</div>';
+  $$('#srvList [data-srv-edit]').forEach(b=>b.onclick=()=>{
+    const sv=list.find(x=>x.code===b.dataset.srvEdit)||{};
+    editingServerCode=sv.code||'';
+    $('#srvCode').value=editingServerCode;$('#srvProtocol').value=sv.protocol||'jellyfin';
+    $('#srvUrl').value=sv.url||'';$('#srvUser').value=sv.username||'';
+    $('#srvPass').value='';$('#srvApiKey').value='';
+    $('#srvProtocol').disabled=!!editingServerCode;
+    $('#srvMsg').textContent='编辑服务器「'+editingServerCode+'」，密码/Key 留空沿用原值';
+  });
+  $$('#srvList [data-srv-default]').forEach(b=>b.onclick=()=>postServerAction({action:'default',code:b.dataset.srvDefault},'已设为默认服务器'));
+  $$('#srvList [data-srv-del]').forEach(b=>b.onclick=()=>{
+    if(!confirm('确定删除服务器「'+b.dataset.srvDel+'」？'))return;
+    postServerAction({action:'delete',code:b.dataset.srvDel},'服务器已删除');
+  });
+}
+function resetServerForm(){
+  editingServerCode='';
+  $('#srvCode').value='';$('#srvUrl').value='';$('#srvUser').value='';$('#srvPass').value='';$('#srvApiKey').value='';
+  $('#srvProtocol').value='jellyfin';$('#srvProtocol').disabled=false;$('#srvMsg').textContent='';
+}
+async function postServerAction(payload,okMsg){
+  const msgEl=$('#srvMsg');
+  msgEl.textContent='正在保存…';
+  try{
+    const r=await fetch('/api/upstream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    let j={};try{j=await r.json();}catch(e){}
+    if(!r.ok||!j.ok)throw new Error((j&&j.error)||('HTTP '+r.status));
+    msgEl.textContent='已保存，等待后端重启…';
+    await waitBackendRestartAny(msgEl);
+    toast(okMsg||'服务器配置已保存');
+    location.reload();
+  }catch(e){msgEl.textContent='保存失败：'+e.message;}
+}
+async function saveServerForm(){
+  const code=$('#srvCode').value.trim(),protocol=$('#srvProtocol').value;
+  if(!code){$('#srvMsg').textContent='请填写服务器编码';return;}
+  const payload={action:editingServerCode?'update':'add',code,protocol,
+    url:$('#srvUrl').value.trim(),username:$('#srvUser').value.trim(),
+    password:$('#srvPass').value,apiKey:protocol==='jellyfin'?$('#srvApiKey').value:''};
+  await postServerAction(payload,editingServerCode?'服务器已更新':'服务器已添加');
 }
 async function waitBackendRestart(mode,msgEl){
   await new Promise(r=>setTimeout(r,1800));
@@ -2201,6 +2355,18 @@ async function waitBackendRestart(mode,msgEl){
         const j=await r.json();
         if(j&&j.ok&&j.upstreamMode===mode)return;
       }
+    }catch(e){}
+    if(msgEl)msgEl.textContent='后端重启中…（'+(i+1)+'s）';
+    await new Promise(r=>setTimeout(r,1000));
+  }
+  throw new Error('后端重启超时，请稍后刷新页面');
+}
+async function waitBackendRestartAny(msgEl){
+  await new Promise(r=>setTimeout(r,1800));
+  for(let i=0;i<40;i++){
+    try{
+      const r=await fetch('/health',{cache:'no-store'});
+      if(r.ok){const j=await r.json();if(j&&j.ok&&j.servers)return;}
     }catch(e){}
     if(msgEl)msgEl.textContent='后端重启中…（'+(i+1)+'s）';
     await new Promise(r=>setTimeout(r,1000));
@@ -2392,6 +2558,8 @@ function init(){
   $('#btnCfg').onclick=openCfg;$('#btnCfgSide').onclick=openCfg;
   $('#cfgMode').onchange=()=>fillUpstreamProfile($('#cfgMode').value);
   $('#btnSaveUpstream').onclick=saveUpstreamConfig;
+  $('#btnSrvSave').onclick=saveServerForm;
+  $('#btnSrvReset').onclick=resetServerForm;
   $('#btnDiag').onclick=openDiag;$('#btnDiagSide').onclick=openDiag;
   $('#btnRunDiag').onclick=runDiag;
   $('#btnDemo').onclick=()=>{cfg.demo=true;cfg.token='';cfg.userId='';saveCfg();renderStatus();closeModal('cfgOverlay');navigate('home');toast('已切换到演示模式');};

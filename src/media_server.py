@@ -48,17 +48,115 @@ def load_env(path):
 # 配置默认读脚本同目录 .env；容器部署可用 ENV_FILE 指向挂载的配置文件。
 ENV_FILE = os.environ.get('ENV_FILE') or os.path.join(BASE_DIR, '.env')
 ENV = load_env(ENV_FILE)
-# 上游底座：jellyfin（推荐，自带用户/进度/转码）或 ugreen（绿联 Emby 兼容层，回退）
-UPSTREAM_MODE = ENV.get('UPSTREAM_MODE', 'ugreen').strip().lower()
-IS_JELLYFIN = UPSTREAM_MODE == 'jellyfin'
-UPSTREAM = (ENV.get('JELLYFIN_BASE') if IS_JELLYFIN
-            else ENV.get('UGREEN_BASE') or '').rstrip('/')
-if IS_JELLYFIN and not UPSTREAM:
-    UPSTREAM = 'http://127.0.0.1:8096'
-USER = ENV.get('JELLYFIN_USERNAME', '') if IS_JELLYFIN else ENV.get('UGREEN_USER', '')
-PASS = (ENV.get('JELLYFIN_PASSWORD', '') if IS_JELLYFIN else ENV.get('UGREEN_PASS', '')).strip()
-API_KEY = ENV.get('JELLYFIN_API_KEY', '').strip() if IS_JELLYFIN else ''
-JF_USER_ID = ENV.get('JELLYFIN_USER_ID', '').strip() if IS_JELLYFIN else ''
+# 上游底座：支持多服务器（每台唯一 code），协议 jellyfin / ugreen。
+# .env 中 UPSTREAM_SERVERS 为 JSON 数组；未配置时兼容旧 UPSTREAM_MODE + JELLYFIN_*/UGREEN_* 单服务器字段。
+# 同协议只有一台时可用协议名（jellyfin/ugreen）作为 server 参数；多台时必须用唯一 code。
+class Upstream:
+    def __init__(self, code, protocol, base, username='', password='', api_key='', user_id=''):
+        self.code = code
+        self.protocol = protocol
+        self.is_jellyfin = protocol == 'jellyfin'
+        self.base = base.rstrip('/')
+        self.username = username
+        self.password = password
+        self.api_key = api_key
+        self.user_id = user_id
+        self.token = ''
+        self.server_name = ''
+        self.lock = threading.Lock()
+
+    def view(self):
+        return {'code': self.code, 'protocol': self.protocol, 'url': self.base,
+                'username': self.username, 'hasPassword': bool(self.password),
+                'hasApiKey': bool(self.api_key), 'isDefault': self.code == DEFAULT_UPSTREAM_CODE}
+
+
+def _default_code_for(protocol):
+    return 'Jellyfin' if protocol == 'jellyfin' else 'Ugreen'
+
+
+def parse_upstream_servers(env):
+    """从 .env 解析多服务器列表；返回 (servers dict, default_code)。"""
+    raw = (env.get('UPSTREAM_SERVERS') or '').strip()
+    entries = []
+    if raw:
+        try:
+            data = json.loads(raw)
+            if isinstance(data, list):
+                entries = [x for x in data if isinstance(x, dict)]
+        except Exception as e:
+            sys.stderr.write('invalid UPSTREAM_SERVERS: %s\n' % e)
+    if not entries:
+        mode = (env.get('UPSTREAM_MODE') or 'ugreen').strip().lower()
+        is_jf = mode == 'jellyfin'
+        url = (env.get('JELLYFIN_BASE') if is_jf else env.get('UGREEN_BASE') or '').rstrip('/')
+        if is_jf and not url:
+            url = 'http://127.0.0.1:8096'
+        entries = [{
+            'code': _default_code_for(mode), 'protocol': mode, 'url': url,
+            'username': env.get('JELLYFIN_USERNAME', '') if is_jf else env.get('UGREEN_USER', ''),
+            'password': (env.get('JELLYFIN_PASSWORD', '') if is_jf else env.get('UGREEN_PASS', '')).strip(),
+            'apiKey': env.get('JELLYFIN_API_KEY', '').strip() if is_jf else '',
+            'userId': env.get('JELLYFIN_USER_ID', '').strip() if is_jf else '',
+        }]
+    servers = {}
+    for i, e in enumerate(entries):
+        protocol = str(e.get('protocol') or 'jellyfin').strip().lower()
+        if protocol not in ('jellyfin', 'ugreen'):
+            protocol = 'jellyfin'
+        code = str(e.get('code') or '').strip() or _default_code_for(protocol)
+        if code in servers:
+            code = '%s-%d' % (code, i + 1)
+        url = str(e.get('url') or '').strip().rstrip('/')
+        if not url:
+            continue
+        servers[code] = Upstream(
+            code=code, protocol=protocol, base=url,
+            username=str(e.get('username') or '').strip(),
+            password=str(e.get('password') or '').strip(),
+            api_key=str(e.get('apiKey') or '').strip() if protocol == 'jellyfin' else '',
+            user_id=str(e.get('userId') or '').strip(),
+        )
+    if not servers:
+        servers['Jellyfin'] = Upstream('Jellyfin', 'jellyfin', 'http://127.0.0.1:8096')
+    default_code = (env.get('UPSTREAM_DEFAULT_CODE') or '').strip()
+    if default_code not in servers:
+        default_code = list(servers.keys())[0]
+    return servers, default_code
+
+
+UPSTREAM_SERVERS, DEFAULT_UPSTREAM_CODE = parse_upstream_servers(ENV)
+
+
+def resolve_upstream(server=None):
+    """按 code 选上游；同协议只有一台时允许用协议名（jellyfin/ugreen）。"""
+    code = str(server or '').strip()
+    if not code:
+        return UPSTREAM_SERVERS[DEFAULT_UPSTREAM_CODE]
+    if code in UPSTREAM_SERVERS:
+        return UPSTREAM_SERVERS[code]
+    low = code.lower()
+    for k, u in UPSTREAM_SERVERS.items():
+        if k.lower() == low:
+            return u
+    matches = [u for u in UPSTREAM_SERVERS.values() if u.protocol == low]
+    if len(matches) == 1:
+        return matches[0]
+    raise ValueError('未知上游服务器：%s' % code)
+
+
+def _default_upstream():
+    return UPSTREAM_SERVERS[DEFAULT_UPSTREAM_CODE]
+
+
+DEFAULT_UP = _default_upstream()
+UPSTREAM_MODE = DEFAULT_UP.protocol
+IS_JELLYFIN = DEFAULT_UP.is_jellyfin
+UPSTREAM = DEFAULT_UP.base
+USER = DEFAULT_UP.username
+PASS = DEFAULT_UP.password
+API_KEY = DEFAULT_UP.api_key
+JF_USER_ID = DEFAULT_UP.user_id
 # Jellyfin 容器内媒体路径 -> 运行环境可读路径（供本机 ffmpeg / 字幕抽取直读）。
 # 具体映射由部署侧 .env 的 JELLYFIN_PATH_MAP 提供，例如
 #   JELLYFIN_PATH_MAP=/pt/=>/media/pt/,/video/=>/media/video/
@@ -351,64 +449,82 @@ def normalize_payload(obj, host, scheme='http'):
     return obj
 
 
-def login():
+def _sync_default_upstream(up):
+    """默认上游的 token/user/server_name 同步到全局兼容别名。"""
     global TOKEN, USER_ID, SERVER_NAME
-    if IS_JELLYFIN and API_KEY:
-        # Jellyfin 静态 API Key：直接作为 token，无需用户名密码登录
-        TOKEN = API_KEY
-        if JF_USER_ID:
-            USER_ID = JF_USER_ID
-        elif USER:
+    if up is DEFAULT_UP:
+        TOKEN, USER_ID, SERVER_NAME = up.token, up.user_id, up.server_name
+
+
+def login_upstream(up=None):
+    """登录指定上游并缓存 token/user_id/server_name（每服务器独立）。"""
+    up = up or _default_upstream()
+    with up.lock:
+        if up.token:
+            return up.token
+        if up.is_jellyfin and up.api_key:
+            # Jellyfin 静态 API Key：直接作为 token，无需用户名密码登录
+            up.token = up.api_key
+            if DEFAULT_UP is up and JF_USER_ID:
+                up.user_id = JF_USER_ID
+            elif up.username:
+                try:
+                    req = urllib.request.Request(
+                        up.base + '/Users',
+                        headers={'Authorization': 'MediaBrowser Token="%s"' % up.token})
+                    with urllib.request.urlopen(req, timeout=10) as r:
+                        for u in json.loads(r.read().decode('utf-8', 'ignore')):
+                            if str(u.get('Name') or '').lower() == up.username.lower():
+                                up.user_id = str(u.get('Id') or '')
+                                break
+                except Exception as e:
+                    sys.stderr.write('jellyfin user lookup failed (%s): %s\n' % (up.code, e))
             try:
-                req = urllib.request.Request(
-                    UPSTREAM + '/Users',
-                    headers={'Authorization': 'MediaBrowser Token="%s"' % TOKEN})
-                with urllib.request.urlopen(req, timeout=10) as r:
-                    for u in json.loads(r.read().decode('utf-8', 'ignore')):
-                        if str(u.get('Name') or '').lower() == USER.lower():
-                            USER_ID = str(u.get('Id') or '')
-                            break
-            except Exception as e:
-                sys.stderr.write('jellyfin user lookup failed: %s\n' % e)
+                req2 = urllib.request.Request(up.base + '/System/Info/Public')
+                with urllib.request.urlopen(req2, timeout=10) as r:
+                    up.server_name = json.loads(r.read().decode('utf-8', 'ignore')).get('ServerName', '')
+            except Exception:
+                up.server_name = ''
+            sys.stderr.write('[%s] jellyfin api key login ok code=%s user=%s server=%s\n' %
+                             (time.strftime('%H:%M:%S'), up.code, up.user_id, up.server_name))
+            _sync_default_upstream(up)
+            return up.token
+        url = up.base + '/Users/AuthenticateByName'
+        data = json.dumps({'Username': up.username, 'Pw': up.password, 'Password': up.password}).encode()
+        hdr = {'Content-Type': 'application/json'}
+        if up.is_jellyfin:
+            hdr['Authorization'] = ('MediaBrowser Client="UgreenWebPlayer", '
+                                    'Device="WebBrowser", DeviceId="ugreen-server", Version="1.0.0"')
+            hdr['X-Emby-Authorization'] = hdr['Authorization']
+        req = urllib.request.Request(url, data=data, headers=hdr, method='POST')
+        with urllib.request.urlopen(req, context=SSL_CTX, timeout=20) as r:
+            a = json.loads(r.read().decode('utf-8', 'ignore'))
+        up.token = a['AccessToken']
+        up.user_id = (a.get('User') or {}).get('Id', '')
         try:
-            req2 = urllib.request.Request(UPSTREAM + '/System/Info/Public')
-            with urllib.request.urlopen(req2, timeout=10) as r:
-                SERVER_NAME = json.loads(r.read().decode('utf-8', 'ignore')).get('ServerName', '')
+            req2 = urllib.request.Request(up.base + '/System/Info', headers={
+                'X-Emby-Token': up.token,
+                **({'Authorization': 'MediaBrowser Token="%s"' % up.token} if up.is_jellyfin else {}),
+            })
+            with urllib.request.urlopen(req2, context=SSL_CTX, timeout=10) as r:
+                up.server_name = json.loads(r.read().decode('utf-8', 'ignore')).get('ServerName', '')
         except Exception:
-            SERVER_NAME = ''
-        sys.stderr.write('[%s] jellyfin api key login ok user=%s server=%s\n' %
-                         (time.strftime('%H:%M:%S'), USER_ID, SERVER_NAME))
-        return TOKEN
-    url = UPSTREAM + '/Users/AuthenticateByName'
-    data = json.dumps({'Username': USER, 'Pw': PASS, 'Password': PASS}).encode()
-    hdr = {'Content-Type': 'application/json'}
-    if IS_JELLYFIN:
-        hdr['Authorization'] = ('MediaBrowser Client="UgreenWebPlayer", '
-                                'Device="WebBrowser", DeviceId="ugreen-server", Version="1.0.0"')
-        hdr['X-Emby-Authorization'] = hdr['Authorization']
-    req = urllib.request.Request(url, data=data, headers=hdr, method='POST')
-    with urllib.request.urlopen(req, context=SSL_CTX, timeout=20) as r:
-        a = json.loads(r.read().decode('utf-8', 'ignore'))
-    TOKEN = a['AccessToken']
-    USER_ID = (a.get('User') or {}).get('Id', '')
-    try:
-        req2 = urllib.request.Request(UPSTREAM + '/System/Info', headers={
-            'X-Emby-Token': TOKEN,
-            **({'Authorization': 'MediaBrowser Token="%s"' % TOKEN} if IS_JELLYFIN else {}),
-        })
-        with urllib.request.urlopen(req2, context=SSL_CTX, timeout=10) as r:
-            SERVER_NAME = json.loads(r.read().decode('utf-8', 'ignore')).get('ServerName', '')
-    except Exception:
-        SERVER_NAME = ''
-    sys.stderr.write('[%s] login ok user=%s server=%s\n' %
-                     (time.strftime('%H:%M:%S'), USER_ID, SERVER_NAME))
-    return TOKEN
+            up.server_name = ''
+        sys.stderr.write('[%s] login ok code=%s user=%s server=%s\n' %
+                         (time.strftime('%H:%M:%S'), up.code, up.user_id, up.server_name))
+        _sync_default_upstream(up)
+        return up.token
 
 
-def ensure_token():
-    if not TOKEN:
-        login()
-    return TOKEN
+def login():
+    return login_upstream(_default_upstream())
+
+
+def ensure_token(server=None):
+    up = resolve_upstream(server)
+    if not up.token:
+        login_upstream(up)
+    return up.token
 
 
 # ---- 页面配置上游服务器（写 .env 后自重启） --------------------------------
@@ -444,6 +560,8 @@ def upstream_config_payload():
         'username': USER,
         'hasPassword': bool(PASS),
         'hasApiKey': bool(API_KEY) if IS_JELLYFIN else False,
+        'defaultCode': DEFAULT_UPSTREAM_CODE,
+        'servers': [u.view() for u in UPSTREAM_SERVERS.values()],
         'profiles': profiles,
     }
 
@@ -584,38 +702,42 @@ def schedule_self_restart(delay=0.6):
 
 
 def upstream_request(path, method='GET', headers=None, data=None, retry=True,
-                     timeout=None, token=None, uid=None):
-    """向上游 9443 发请求，注入后端 token；401 时自动重登并重试一次。
+                     timeout=None, token=None, uid=None, server=None):
+    """向指定上游发请求，注入后端 token；401 时自动重登并重试一次。
 
+    server 可为服务器 code，或同协议唯一服务器时的协议名（jellyfin/ugreen），缺省为默认上游。
     token/uid 显式传入时按指定账号（语音绑定账号回写进度）请求，不在 401 时
     自动重登——由调用方清缓存后自行重试，避免把别的账号 token 混用。
     """
-    tok = token or ensure_token()
-    eff_uid = str(USER_ID if IS_JELLYFIN else (uid if uid is not None else USER_ID))
+    up = resolve_upstream(server)
+    tok = token or ensure_token(up.code)
+    eff_uid = str(up.user_id if up.is_jellyfin else (uid if uid is not None else up.user_id))
     h = dict(headers or {})
     h['X-Emby-Token'] = tok
     # Jellyfin 12.x 校验 Authorization: MediaBrowser Token=...；绿联兼容层沿用 X-Emby-Token
-    if IS_JELLYFIN:
+    if up.is_jellyfin:
         h['Authorization'] = 'MediaBrowser Token="%s"' % tok
     h['X-Emby-Authorization'] = (
         'MediaBrowser Client="UgreenWebPlayer", Device="WebBrowser", '
         'DeviceId="ugreen-server", Version="1.0.0", UserId="%s", Token="%s"'
         % (eff_uid, tok)
     )
-    req = urllib.request.Request(UPSTREAM + path, data=data, headers=h, method=method)
+    req = urllib.request.Request(up.base + path, data=data, headers=h, method=method)
     try:
         return urllib.request.urlopen(req, context=SSL_CTX, timeout=timeout)
     except urllib.error.HTTPError as e:
-        if e.code == 401 and retry and token is None and not (IS_JELLYFIN and API_KEY):
-            login()
+        if e.code == 401 and retry and token is None and not (up.is_jellyfin and up.api_key):
+            with up.lock:
+                up.token = ''
+            login_upstream(up)
             return upstream_request(path, method, headers, data, retry=False,
-                                    timeout=timeout, token=token, uid=uid)
+                                    timeout=timeout, token=token, uid=uid, server=up.code)
         return e
 
 
-def upstream_json(path, timeout=10.0):
+def upstream_json(path, timeout=10.0, server=None):
     """GET 上游 JSON（带超时，语音链路不能无限等）。失败抛 RuntimeError。"""
-    r = upstream_request(path, 'GET', timeout=timeout)
+    r = upstream_request(path, 'GET', timeout=timeout, server=server)
     try:
         status = getattr(r, 'status', getattr(r, 'code', 502))
         raw = r.read()
@@ -1059,9 +1181,10 @@ def _local_progress_map(uid):
     return {str(r.get('itemId')): r for r in list_local_progress(uid)}
 
 
-def _account_login(username, password):
+def _account_login(username, password, server=None):
+    up = resolve_upstream(server)
     body = json.dumps({'Username': username, 'Pw': password, 'Password': password}).encode('utf-8')
-    req = urllib.request.Request(UPSTREAM + '/Users/AuthenticateByName', data=body,
+    req = urllib.request.Request(up.base + '/Users/AuthenticateByName', data=body,
                                  headers={'Content-Type': 'application/json'}, method='POST')
     with urllib.request.urlopen(req, context=SSL_CTX, timeout=15) as r:
         a = json.loads(r.read().decode('utf-8', 'ignore'))
@@ -3200,6 +3323,39 @@ def start_subtitle_job(item_id, path, track=None):
     return 'pending'
 
 
+def _servers_env_updates(servers, default_code):
+    """序列化 UPSTREAM_SERVERS 并同步默认上游的旧兼容字段（密钥只落 .env）。"""
+    entries = [{
+        'code': u.code, 'protocol': u.protocol, 'url': u.base,
+        'username': u.username,
+        'password': u.password if u.protocol == 'ugreen' else '',
+        'apiKey': u.api_key if u.is_jellyfin else '',
+        'userId': u.user_id,
+    } for u in servers.values()]
+    updates = {
+        'UPSTREAM_SERVERS': json.dumps(entries, ensure_ascii=False, separators=(',', ':')),
+        'UPSTREAM_DEFAULT_CODE': default_code,
+    }
+    du = servers[default_code]
+    if du.is_jellyfin:
+        updates.update({
+            'UPSTREAM_MODE': 'jellyfin',
+            'JELLYFIN_BASE': du.base,
+            'JELLYFIN_USERNAME': du.username,
+            'JELLYFIN_API_KEY': du.api_key,
+            'JELLYFIN_PASSWORD': du.password,
+            'JELLYFIN_USER_ID': du.user_id,
+        })
+    else:
+        updates.update({
+            'UPSTREAM_MODE': 'ugreen',
+            'UGREEN_BASE': du.base,
+            'UGREEN_USER': du.username,
+            'UGREEN_PASS': du.password,
+        })
+    return updates
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
@@ -3353,7 +3509,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _save_upstream(self, data):
-        """页面保存上游配置：校验连通性 → 更新 .env → 当前进程自重启生效。"""
+        """页面保存上游配置：校验连通性 → 更新 .env → 当前进程自重启生效。
+
+        支持两种请求：
+          - 多服务器管理：action=add|update|delete|default，带 code/protocol/url/username/password|apiKey
+          - 旧表单兼容：mode/url/username/password/apiKey（更新默认上游 profile）
+        """
         if (self.headers.get('Sec-Fetch-Site') or '').strip().lower() == 'cross-site':
             self._json({'ok': False, 'error': '仅允许同源页面修改服务器配置'}, 403)
             return
@@ -3364,6 +3525,91 @@ class Handler(http.server.BaseHTTPRequestHandler):
             req = json.loads((data or b'{}').decode('utf-8'))
             if not isinstance(req, dict):
                 raise ValueError('请求格式无效')
+            env = load_env(ENV_FILE)
+            servers, default_code = parse_upstream_servers(env)
+            action = str(req.get('action') or '').strip().lower()
+
+            if action in ('add', 'update', 'delete', 'default'):
+                code = str(req.get('code') or '').strip()
+                if not code:
+                    raise ValueError('请填写服务器编码')
+                if action == 'delete':
+                    if code not in servers:
+                        raise ValueError('服务器编码不存在：%s' % code)
+                    if len(servers) <= 1:
+                        raise ValueError('至少保留一台服务器')
+                    del servers[code]
+                    if default_code == code:
+                        default_code = list(servers.keys())[0]
+                    updates = _servers_env_updates(servers, default_code)
+                    update_env_file(ENV_FILE, updates)
+                    self._json({'ok': True, 'saved': True, 'restarting': True,
+                                'action': action, 'code': code, 'defaultCode': default_code})
+                    access_log(self._cli_ip(), 'POST', '/api/upstream', 200,
+                               'action=delete code=%s' % code)
+                    schedule_self_restart()
+                    return
+                if action == 'default':
+                    if code not in servers:
+                        raise ValueError('服务器编码不存在：%s' % code)
+                    default_code = code
+                    updates = _servers_env_updates(servers, default_code)
+                    update_env_file(ENV_FILE, updates)
+                    self._json({'ok': True, 'saved': True, 'restarting': True,
+                                'action': action, 'code': code, 'defaultCode': default_code})
+                    access_log(self._cli_ip(), 'POST', '/api/upstream', 200,
+                               'action=default code=%s' % code)
+                    schedule_self_restart()
+                    return
+                if len(code) > 40 or any(c in code for c in '\r\n"\' ') or code in ('server',):
+                    raise ValueError('服务器编码需 1-40 字符，不含空白或引号')
+                if action == 'add' and code in servers:
+                    raise ValueError('服务器编码已存在：%s' % code)
+                if action == 'update' and code not in servers:
+                    raise ValueError('服务器编码不存在：%s' % code)
+                protocol = str(req.get('protocol') or 'jellyfin').strip().lower()
+                if protocol not in ('jellyfin', 'ugreen'):
+                    raise ValueError('服务器类型无效')
+                url = _normalize_upstream_url(req.get('url'))
+                if any(c.isspace() for c in url):
+                    raise ValueError('服务器地址不能包含空白字符')
+                username = str(req.get('username') or '').strip()
+                password = str(req.get('password') or '')
+                api_key = str(req.get('apiKey') or '').strip() if protocol == 'jellyfin' else ''
+                if not username:
+                    raise ValueError('请填写账号')
+                if any(c in username or c in password or c in api_key for c in '\r\n'):
+                    raise ValueError('账号或密码不能包含换行')
+                old = servers.get(code)
+                if api_key:
+                    use_key, use_pw = api_key, ''
+                elif password:
+                    use_key, use_pw = '', password
+                elif old:
+                    use_key, use_pw = old.api_key, old.password
+                elif protocol == 'jellyfin':
+                    raise ValueError('请填写密码或 API Key')
+                else:
+                    raise ValueError('请填写密码')
+                probe = _probe_upstream(protocol, url, username, password=use_pw, api_key=use_key)
+                servers[code] = Upstream(
+                    code=code, protocol=protocol, base=url, username=username,
+                    password=use_pw if protocol == 'ugreen' else '',
+                    api_key=use_key if protocol == 'jellyfin' else '',
+                    user_id=probe.get('userId', ''),
+                )
+                if action == 'add' or req.get('setDefault'):
+                    default_code = code
+                updates = _servers_env_updates(servers, default_code)
+                update_env_file(ENV_FILE, updates)
+                self._json({'ok': True, 'saved': True, 'restarting': True,
+                            'action': action, 'code': code, 'defaultCode': default_code})
+                access_log(self._cli_ip(), 'POST', '/api/upstream', 200,
+                           'action=%s code=%s protocol=%s url=%s' % (action, code, protocol, url))
+                schedule_self_restart()
+                return
+
+            # ---- 旧表单兼容：更新默认上游 ----
             mode = str(req.get('mode') or '').strip().lower()
             if mode not in ('jellyfin', 'ugreen'):
                 raise ValueError('服务器类型无效')
@@ -3377,45 +3623,55 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ValueError('请填写账号')
             if any(c in username or c in password or c in api_key for c in '\r\n'):
                 raise ValueError('账号或密码不能包含换行')
-            env = load_env(ENV_FILE)
+            target_code = ''
+            if servers[default_code].protocol == mode:
+                target_code = default_code
+            else:
+                for k, u in servers.items():
+                    if u.protocol == mode:
+                        target_code = k
+                        break
+            if not target_code:
+                target_code = _default_code_for(mode)
+                n = 2
+                while target_code in servers:
+                    target_code = '%s-%d' % (_default_code_for(mode), n)
+                    n += 1
+            old = servers.get(target_code)
             if mode == 'jellyfin':
-                old_key = (env.get('JELLYFIN_API_KEY') or '').strip()
-                old_pw = (env.get('JELLYFIN_PASSWORD') or '').strip()
                 if api_key:
                     use_key, use_pw = api_key, ''
                 elif password:
                     use_key, use_pw = '', password
-                elif old_key:
-                    use_key, use_pw = old_key, ''
-                elif old_pw:
-                    use_key, use_pw = '', old_pw
+                elif old and old.api_key:
+                    use_key, use_pw = old.api_key, ''
+                elif old and old.password:
+                    use_key, use_pw = '', old.password
+                elif (env.get('JELLYFIN_API_KEY') or '').strip():
+                    use_key, use_pw = (env.get('JELLYFIN_API_KEY') or '').strip(), ''
+                elif (env.get('JELLYFIN_PASSWORD') or '').strip():
+                    use_key, use_pw = '', (env.get('JELLYFIN_PASSWORD') or '').strip()
                 else:
                     raise ValueError('请填写密码或 API Key')
-                probe = _probe_upstream('jellyfin', url, username, password=use_pw, api_key=use_key)
-                updates = {
-                    'UPSTREAM_MODE': 'jellyfin',
-                    'JELLYFIN_BASE': url,
-                    'JELLYFIN_USERNAME': username,
-                    'JELLYFIN_API_KEY': use_key,
-                    'JELLYFIN_PASSWORD': use_pw,
-                    'JELLYFIN_USER_ID': probe.get('userId', ''),
-                }
             else:
-                use_pw = password or (env.get('UGREEN_PASS') or '').strip()
+                use_key = ''
+                use_pw = password or (old.password if old else '') or (env.get('UGREEN_PASS') or '').strip()
                 if not use_pw:
                     raise ValueError('请填写密码')
-                _probe_upstream('ugreen', url, username, password=use_pw)
-                updates = {
-                    'UPSTREAM_MODE': 'ugreen',
-                    'UGREEN_BASE': url,
-                    'UGREEN_USER': username,
-                    'UGREEN_PASS': use_pw,
-                }
+            probe = _probe_upstream(mode, url, username, password=use_pw, api_key=use_key)
+            servers[target_code] = Upstream(
+                code=target_code, protocol=mode, base=url, username=username,
+                password=use_pw if mode == 'ugreen' else '',
+                api_key=use_key if mode == 'jellyfin' else '',
+                user_id=probe.get('userId', ''),
+            )
+            default_code = target_code
+            updates = _servers_env_updates(servers, default_code)
             update_env_file(ENV_FILE, updates)
             self._json({'ok': True, 'saved': True, 'restarting': True,
-                        'mode': mode, 'url': url, 'username': username})
+                        'mode': mode, 'code': target_code, 'url': url, 'username': username})
             access_log(self._cli_ip(), 'POST', '/api/upstream', 200,
-                       'mode=%s url=%s user=%s' % (mode, url, username))
+                       'mode=%s code=%s url=%s user=%s' % (mode, target_code, url, username))
             schedule_self_restart()
         except ValueError as e:
             self._json({'ok': False, 'error': str(e)}, 400)
@@ -3488,6 +3744,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == '/health':
             self._json({'ok': True, 'userId': USER_ID, 'serverName': SERVER_NAME,
                         'upstream': UPSTREAM, 'upstreamMode': UPSTREAM_MODE,
+                        'defaultCode': DEFAULT_UPSTREAM_CODE,
+                        'servers': [u.view() for u in UPSTREAM_SERVERS.values()],
                         'castApiVersion': '1.1', 'transcoder': 'h264_qsv'})
             return
         if path == '/api/auth':
@@ -3504,7 +3762,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if path == '/api/config':
             self._json({'ok': True, 'serverName': SERVER_NAME, 'userId': USER_ID,
-                        'username': USER})
+                        'username': USER, 'defaultCode': DEFAULT_UPSTREAM_CODE,
+                        'servers': [u.view() for u in UPSTREAM_SERVERS.values()]})
             return
         if path == '/api/upstream':
             self._json(upstream_config_payload())
@@ -4130,6 +4389,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if m:
             pp = '/videos/%s/stream.mp4' % m.group(1)
         clean_qs = strip_stream_auth_query(qs) if sep else ''
+        # 服务器编码走请求头或 server 查询参数，不透传给上游
+        server_code = (self.headers.get('X-Upstream-Code') or '').strip()
+        if clean_qs:
+            qpairs = urllib.parse.parse_qsl(clean_qs, keep_blank_values=True)
+            for k, v in list(qpairs):
+                if k.lower() == 'server':
+                    if not server_code and v:
+                        server_code = v.strip()
+                    qpairs.remove((k, v))
+            clean_qs = urllib.parse.urlencode(qpairs)
         path = pp + ('?' + clean_qs if clean_qs else '')
 
         fwd = {}
@@ -4143,7 +4412,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         ua = (self.headers.get('User-Agent') or '')[:48]
         note = ua + ((' range=' + self.headers.get('Range')) if self.headers.get('Range') else '')
         try:
-            r = upstream_request(path, method, fwd, data)
+            r = upstream_request(path, method, fwd, data, server=server_code)
         except Exception as e:
             self._json({'error': str(e)}, 502)
             access_log(self.client_address[0], method, orig_path, 502, note)
@@ -4204,7 +4473,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         access_log(self.client_address[0], method, orig_path, status, note + (' bytes=%d' % sent if sent else ''))
 
     def _transcode(self, item, q):
-        tok = ensure_token()
+        server_code = (q.get('server') or [''])[0] or (self.headers.get('X-Upstream-Code') or '').strip()
+        up = resolve_upstream(server_code)
+        tok = ensure_token(up.code)
         start = q.get('start', ['0'])[0]
         try:
             float(start)
@@ -4212,7 +4483,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             start = '0'
         quality = q.get('quality', ['high'])[0]
         src = '%s/videos/%s/stream.mp4?api_key=%s' % (
-            UPSTREAM, item, urllib.parse.quote(tok, safe=''))
+            up.base, item, urllib.parse.quote(tok, safe=''))
         if quality == 'audio':
             # 场景 A 仅转音频：视频流原样拷贝（-c:v copy，零重编码、画质无损、几乎不占 N100，
             # 实测 4K 片源 25–31x 实时），只把浏览器不支持的 DTS/EAC3/AC3/TrueHD 音轨转成 AAC。

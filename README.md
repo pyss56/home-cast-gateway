@@ -27,10 +27,12 @@
 - Web「原画直连」与 Web 转码：媒体字节经 Jellyfin 的 `/videos/{id}/stream.mp4` 提供（网关代理 Range，转码 ffmpeg 输入也是 Jellyfin HTTP 流）；网关负责鉴权/签名、档位音轨字幕选择、QSV 转码与本地进度。
 - 电视 DLNA 投屏 `/dlna/{id}`：本项目 ffmpeg **直接读取挂载的 `/media/*` 文件**做 QSV 转码和字幕烧录，只向 Jellyfin 查条目路径/元数据；`/api/tracks` 与字幕抽取同样直接探测本地挂载文件。因此 Jellyfin 仍然必需（列表、元数据、Web 播放与条目路径都依赖它），但电视投屏的转码不占用 Jellyfin 转码能力。
 
-## Web 浏览、媒体库筛选与剧集折叠
+## Web 浏览、多服务器筛选与剧集折叠
 
-- **媒体库筛选**：内容区顶部提供「媒体库筛选」条（桌面与手机均显示），含「全部」与各媒体库按钮；选中后首页、继续观看、最近添加、搜索均带 `ParentId` 只展示该库内容，标题标出库名。侧栏点某媒体库会同步高亮筛选条；点「首页」或「全部」恢复全库。筛选状态不落盘，刷新页面回到「全部」。
-- **来源媒体库标签**：海报卡片右上角、继续观看条与详情弹窗均显示该条目所属媒体库名称，按库名分配不同色条便于区分；Jellyfin 条目本身不带所属库字段，前端按 `/Users/{id}/Views` 分库建立一次性的 `条目 ID → 媒体库名` 索引（按服务器/账号缓存），首屏占位标签在索引完成后自动填充，无需重渲染。
+- **多服务器（按编码）**：`.env` 中的 `UPSTREAM_SERVERS`（JSON 数组）可配置任意多台上游，每台有唯一 `code`、`protocol`（`jellyfin` / `ugreen`）、`url`、`username`、`password` 或 `apiKey`、`userId`；`UPSTREAM_DEFAULT_CODE` 指定默认服务器（语音桥与 DLNA 投屏走默认服务器）。未配置 `UPSTREAM_SERVERS` 时自动兼容旧 `UPSTREAM_MODE` + `JELLYFIN_*` / `UGREEN_*` 单服务器字段，默认编码为协议名 `Jellyfin` / `Ugreen`。同协议只有一台时可用协议名（如 `jellyfin`）作为 `server` 寻址；多台时必须用唯一编码。
+- **服务器筛选**：内容区顶部筛选条第一组为「服务器」（「全部」+ 各服务器编码），选中后首页/继续观看/最近添加/媒体库/搜索只查该服务器；选「全部」时并发查询所有已配置服务器，首页按服务器分段展示。第二组为「媒体库」筛选（带 `ParentId` 只展示该库），两组可叠加。筛选状态不落盘，刷新回到「全部」。
+- **来源服务器标签**：海报卡片右上角、继续观看条与详情弹窗均显示该条目所属服务器编码，按编码分配不同色条；点击条目播放、查看详情与播放流地址自动携带该服务器编码（请求头 `X-Upstream-Code` 或查询参数 `server`），多服务器之间不串台。
+- **页面管理服务器**：设置弹窗「多服务器管理」可按编码新增、编辑、删除、设为默认；保存前校验连通性与凭据，密钥只写 `.env` 不下发浏览器，保存后后端自重启生效。旧「默认媒体服务器」表单仍兼容。
 - **剧集折叠**：首页「最近添加」、侧栏「最近添加」、媒体库页与搜索均只查询 `Movie,Series`，不把 `Episode` 平铺到海报墙/搜索结果里：电视剧按**剧**折叠为一张卡片，点进详情页再按分季查看分集并播放。「继续观看」仍按分集显示「剧名 · 分集名」，便于精确到集续播。
 
 ## 目录
@@ -53,8 +55,8 @@
 
 | 位置 | media_server.py | index.html |
 |---|---|---|
-| 线上 NAS（Docker 容器 `home-cast-gateway`） | `58cd157fe6e45e26f0966964cf454300`（已上线） | `ed6756d561a8c86fe5c0e55482d9a191`（已上线） |
-| `src/` 工作副本 | `58cd157fe6e45e26f0966964cf454300`（与线上一致） | `ed6756d561a8c86fe5c0e55482d9a191`（与线上一致） |
+| 线上 NAS（Docker 容器 `home-cast-gateway`） | `675865fc75f8605293c84ef33463a23d`（已上线） | `c4ce030ba13ef5e8ba7ed08fe7317fe8`（已上线） |
+| `src/` 工作副本 | `675865fc75f8605293c84ef33463a23d`（与线上一致） | `c4ce030ba13ef5e8ba7ed08fe7317fe8`（与线上一致） |
 | `snapshots/` | `_live_media_server.py`（切 Jellyfin 前的线上备份）、`_media_server_current.py` | `_live_index.html`、`_index_current.html` |
 
 ## 部署
@@ -172,6 +174,7 @@ Jellyfin 容器内媒体路径到运行环境可读路径的映射由部署侧 `
 - 按设备投屏记录与房间控制/跳转：`python3 tests/test_dlna_last_cast.py`（离线验证 `.last_cast.json` 按设备分档持久化、旧格式迁移、按音箱房间/显式 room/显式设备定位、两个房间互不串台、无记录房间 404、无片名 seek 绝对/相对跳转、活跃会话进度优先、越界钳制、原画直推回退、无记录错误码）。
 - 签名与鉴权专项：`python3 tests/test_stream_sign.py`（自动在临时目录生成假 `.env`，纯离线验证 HMAC 覆盖路径/查询参数/过期时间、`CAST_LINK_SIGN_TTL`、401 门禁、登录 Cookie；设 `UGW_SIGN_HTTP=1` 可加跑本地 HTTP 端到端用例）。
 - 页面配置上游：`python3 tests/test_upstream_config.py`（离线假上游验证 `.env` 原子更新/备份、Jellyfin API Key 与账号密码、绿联账号密码校验、`/api/upstream` GET 不泄露密钥、错误凭据不落盘）。
+- 多服务器按编码：`python3 tests/test_multi_upstream.py`（离线假上游验证 `UPSTREAM_SERVERS` 多服务器解析与旧单服务器兼容、协议名唯一性规则、`X-Upstream-Code` 与 `?server=` 路由、`/api/upstream` 增删改默认与密钥不回显）。
 
 ## 与语音桥的衔接契约
 
