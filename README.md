@@ -27,6 +27,10 @@
 - Web「原画直连」与 Web 转码：媒体字节经 Jellyfin 的 `/videos/{id}/stream.mp4` 提供（网关代理 Range，转码 ffmpeg 输入也是 Jellyfin HTTP 流）；网关负责鉴权/签名、档位音轨字幕选择、QSV 转码与本地进度。
 - 电视 DLNA 投屏 `/dlna/{id}`：本项目 ffmpeg **直接读取挂载的 `/media/*` 文件**做 QSV 转码和字幕烧录，只向 Jellyfin 查条目路径/元数据；`/api/tracks` 与字幕抽取同样直接探测本地挂载文件。因此 Jellyfin 仍然必需（列表、元数据、Web 播放与条目路径都依赖它），但电视投屏的转码不占用 Jellyfin 转码能力。
 
+## Web 浏览与剧集折叠
+
+首页「最近添加」、侧栏「最近添加」、媒体库页与搜索均只查询 `Movie,Series`，不把 `Episode` 平铺到海报墙/搜索结果里：电视剧按**剧**折叠为一张卡片，点进详情页再按分季查看分集并播放。「继续观看」仍按分集显示「剧名 · 分集名」，便于精确到集续播。
+
 ## 目录
 
 | 路径 | 说明 |
@@ -43,12 +47,12 @@
 | `snapshots/` | 本地冻结的线上版本快照（已忽略，不入库），仅用于本地对比/回滚参考 |
 | `TODO.md` | 待办主清单（仅本地保留，已加入 `.gitignore` 不随仓库发布） |
 
-## 版本状态（2026-12-28）
+## 版本状态（2026-12-30）
 
 | 位置 | media_server.py | index.html |
 |---|---|---|
-| 线上 NAS（Docker 容器 `home-cast-gateway`） | `58cd157fe6e45e26f0966964cf454300`（已上线） | `073e96a09232331145975c67f3d385bc`（已上线） |
-| `src/` 工作副本 | `58cd157fe6e45e26f0966964cf454300`（与线上一致） | `073e96a09232331145975c67f3d385bc`（与线上一致） |
+| 线上 NAS（Docker 容器 `home-cast-gateway`） | `58cd157fe6e45e26f0966964cf454300`（已上线） | `588cbd446a50b5639c638319f672425e`（已上线） |
+| `src/` 工作副本 | `58cd157fe6e45e26f0966964cf454300`（与线上一致） | `588cbd446a50b5639c638319f672425e`（与线上一致） |
 | `snapshots/` | `_live_media_server.py`（切 Jellyfin 前的线上备份）、`_media_server_current.py` | `_live_index.html`、`_index_current.html` |
 
 ## 部署

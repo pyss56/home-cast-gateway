@@ -1098,7 +1098,7 @@ async function loadHome(){
     const [vs,resume,latest]=await Promise.all([
       api('/Users/'+u+'/Views'),
       api('/Users/'+u+'/Items/Resume?Limit=20&MediaTypes=Video').catch(()=>({Items:[]})),
-      api('/Users/'+u+'/Items?Recursive=true&IncludeItemTypes=Movie,Series,Episode&SortBy=DateCreated&SortOrder=Descending&Limit=18&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio').catch(()=>({Items:[]}))
+      api('/Users/'+u+'/Items?Recursive=true&IncludeItemTypes=Movie,Series&SortBy=DateCreated&SortOrder=Descending&Limit=18&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio').catch(()=>({Items:[]}))
     ]);
     views=vs.Items||[];
     const byView={};
@@ -1145,7 +1145,7 @@ async function loadSimpleView(view){
   try{
     const r=view==='resume'
       ? await api('/Users/'+cfg.userId+'/Items/Resume?Limit=40&MediaTypes=Video')
-      : await api('/Users/'+cfg.userId+'/Items?Recursive=true&IncludeItemTypes=Movie,Series,Episode&SortBy=DateCreated&SortOrder=Descending&Limit=60&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio');
+      : await api('/Users/'+cfg.userId+'/Items?Recursive=true&IncludeItemTypes=Movie,Series&SortBy=DateCreated&SortOrder=Descending&Limit=60&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio');
     currentItems=r.Items||[];
     $('#content').innerHTML='<div class="section-head"><h2>'+(view==='resume'?'继续观看':'最近添加')+'</h2><span class="sub">'+currentItems.length+' 项</span></div>'
       +(currentItems.length?(view==='resume'?'<div class="resume-row">'+currentItems.map(resumeCardHtml).join('')+'</div>':'<div class="grid">'+currentItems.map(cardHtml).join('')+'</div>'):emptyHtml('暂无内容','当前没有匹配的条目'));
@@ -1168,7 +1168,7 @@ async function doSearch(q){
   }
   if(!cfg.token)return;
   try{
-    const r=await api('/Users/'+cfg.userId+'/Items?SearchTerm='+encodeURIComponent(q)+'&Recursive=true&Limit=80&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio');
+    const r=await api('/Users/'+cfg.userId+'/Items?SearchTerm='+encodeURIComponent(q)+'&Recursive=true&IncludeItemTypes=Movie,Series&Limit=80&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio');
     currentItems=r.Items||[];
     $('#content').innerHTML='<div class="section-head"><h2>搜索：'+esc(q)+'</h2><span class="sub">'+currentItems.length+' 项</span></div>'
       +(currentItems.length?'<div class="grid">'+currentItems.map(cardHtml).join('')+'</div>':emptyHtml('无结果','未找到匹配条目'));
