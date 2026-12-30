@@ -711,6 +711,13 @@ def upstream_request(path, method='GET', headers=None, data=None, retry=True,
     """
     up = resolve_upstream(server)
     tok = token or ensure_token(up.code)
+    # 客户端始终用默认服务器 userId 拼 /Users/{uid}/...；路由到其它服务器时
+    # 改写为该服务器自己的 userId，否则绿联等上游会返回 Forbidden。
+    # 显式传入 token/uid 的语音绑定账号调用保持原样，不参与改写。
+    if up.user_id and token is None and uid is None:
+        m = re.match(r'^(/Users/)([^/?]+)(.*)$', path)
+        if m and m.group(2) != up.user_id:
+            path = m.group(1) + up.user_id + m.group(3)
     eff_uid = str(up.user_id if up.is_jellyfin else (uid if uid is not None else up.user_id))
     h = dict(headers or {})
     h['X-Emby-Token'] = tok

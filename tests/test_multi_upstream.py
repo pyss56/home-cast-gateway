@@ -198,6 +198,9 @@ def main():
                 and j.get('Items', [{}])[0].get('Id') == 'item-A', j)
             st, j = api_call(app_port, '/Users/uid-C/Items', headers={'X-Upstream-Code': 'ugreen'})
             chk('代理按协议名 ugreen 路由', st == 200 and j.get('Items'), j)
+            st, j = api_call(app_port, '/Users/uid-B/Items', headers={'X-Upstream-Code': 'Jellyfin'})
+            chk('跨服务器 /Users/{uid} 改写为目标服务器 uid', st == 200
+                and j.get('Items', [{}])[0].get('Id') == 'item-A', j)
             st, j = api_call(app_port, '/Users/uid-A/Items', headers={'X-Upstream-Code': 'nope'})
             chk('未知编码返回 502', st == 502, j)
 
