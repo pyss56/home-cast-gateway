@@ -294,8 +294,14 @@ button.ctrl{display:inline-flex;align-items:center;justify-content:center;gap:5p
 .toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(20px);background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 18px;font-size:13px;box-shadow:var(--shadow);opacity:0;pointer-events:none;transition:.25s;z-index:200}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 
+/* 媒体库筛选条（桌面与手机均显示） */
+.lib-chips{display:flex;align-items:center;gap:8px;overflow-x:auto;padding:10px 28px 2px;border-bottom:1px solid var(--line);scrollbar-width:none;-webkit-overflow-scrolling:touch}
+.lib-chips::-webkit-scrollbar{display:none}
+.lib-chip{flex:0 0 auto;padding:7px 14px;border-radius:20px;background:var(--panel);border:1px solid var(--line);font-size:12px;color:var(--muted);white-space:nowrap;cursor:pointer}
+.lib-chip.active{background:var(--accent);color:var(--on-accent);border-color:transparent;font-weight:700}
+.lib-filter-label{flex:0 0 auto;font-size:12px;color:var(--dim);white-space:nowrap}
+
 /* 手机端：底部导航 + 全宽内容 */
-.lib-chips{display:none}
 @media(max-width:860px){
   .app{display:block;padding-bottom:62px}
   .sidebar{position:fixed;left:0;right:0;bottom:0;top:auto;width:100%;height:62px;flex-basis:auto;
@@ -318,11 +324,8 @@ button.ctrl{display:inline-flex;align-items:center;justify-content:center;gap:5p
   #btnDiag::before{content:'⚙'}
   #btnTheme{padding:6px 8px;font-size:15px}
   #btnTheme #themeTxt{display:none}
-  /* 媒体库横向 chips 条（仅手机显示） */
-  .lib-chips{display:flex;gap:8px;overflow-x:auto;padding:10px 12px 2px;scrollbar-width:none;-webkit-overflow-scrolling:touch}
-  .lib-chips::-webkit-scrollbar{display:none}
-  .lib-chip{flex:0 0 auto;padding:7px 14px;border-radius:20px;background:var(--panel);border:1px solid var(--line);font-size:12px;color:var(--muted);white-space:nowrap}
-  .lib-chip.active{background:var(--accent);color:var(--on-accent);border-color:transparent;font-weight:700}
+  /* 媒体库筛选条：手机端收紧边距 */
+  .lib-chips{padding:10px 12px 2px}
   .content{padding:12px 12px 28px}
   .hero{height:190px;margin-bottom:20px}
   .hero .info{padding:18px 20px}
@@ -654,7 +657,7 @@ const DEVICE_ID=(()=>{let v=localStorage.getItem('ugreen_web_devid');if(!v){v='u
 let cfg=Object.assign({baseUrl:'',prefix:'',username:'',password:'',demo:true,token:'',userId:'',serverName:''},
   (()=>{try{return JSON.parse(localStorage.getItem(CFG_KEY)||'{}');}catch(e){return {};}})());
 let progress=(()=>{try{return JSON.parse(localStorage.getItem(PROG_KEY)||'{}');}catch(e){return {};}})();
-let views=[], currentItems=[], currentCtx={view:'home',libraryId:null,libraryName:''}, searchTimer=null;
+let views=[], currentItems=[], currentCtx={view:'home',libraryId:null,libraryName:''}, searchTimer=null, filterLibId='';
 let diagResults=[];
 let playerState={item:null,episodes:null,epIndex:-1,seasonCtx:null,ms:null,hls:null,usingHls:false,mode:'direct',info:null,
   duration:0,tcStart:0,tcAt:0,pseudoFull:false,orient:'',_ctrlTimer:null,choiceStart:0};
@@ -1005,13 +1008,31 @@ function renderNav(){
     '<button class="nav-item '+(currentCtx.view==='lib'&&currentCtx.libraryId===v.Id?'active':'')+'" data-view="lib" data-lib="'+v.Id+'">'
     +'<span class="ico">'+(v.CollectionType==='tvshows'?'▤':v.CollectionType==='movies'?'▣':'◫')+'</span>'
     +'<span>'+esc(v.Name)+'</span><span class="cnt">'+(v.ChildCount!=null?v.ChildCount:'')+'</span></button>').join('');
-  // 手机端媒体库横向 chips
-  const chips=$('#libChips');
-  if(chips)chips.innerHTML=views.map(v=>
-    '<button class="lib-chip '+(currentCtx.view==='lib'&&currentCtx.libraryId===v.Id?'active':'')+'" data-view="lib" data-lib="'+v.Id+'">'
-    +(v.CollectionType==='tvshows'?'▤ ':v.CollectionType==='movies'?'▣ ':'◫ ')+esc(v.Name)+'</button>').join('');
   $$('[data-view]').forEach(b=>b.onclick=()=>navigate(b.dataset.view,b.dataset.lib));
+  renderLibFilter();
 }
+function renderLibFilter(){
+  const chips=$('#libChips');if(!chips)return;
+  chips.innerHTML='<span class="lib-filter-label">媒体库筛选</span>'
+    +'<button class="lib-chip '+(!filterLibId?'active':'')+'" data-libfilter="">全部</button>'
+    +views.map(v=>'<button class="lib-chip '+(filterLibId===v.Id?'active':'')+'" data-libfilter="'+esc(v.Id)+'">'
+      +(v.CollectionType==='tvshows'?'▤ ':v.CollectionType==='movies'?'▣ ':'◫ ')+esc(v.Name)+'</button>').join('');
+  $$('#libChips [data-libfilter]').forEach(b=>b.onclick=()=>{
+    filterLibId=b.dataset.libfilter||'';
+    if(currentCtx.view==='lib'){
+      if(filterLibId){const v=views.find(x=>x.Id===filterLibId)||{};loadLibrary(filterLibId,v.Name||'媒体库');}
+      else{currentCtx={view:'home',libraryId:null,libraryName:''};renderNav();loadHome();}
+      return;
+    }
+    renderLibFilter();
+    const q=($('#searchInput').value||'').trim();
+    if(q)doSearch(q);
+    else if(currentCtx.view==='resume'||currentCtx.view==='latest')loadSimpleView(currentCtx.view);
+    else loadHome();
+  });
+}
+function filterLibQuery(){return filterLibId?('&ParentId='+encodeURIComponent(filterLibId)):'';}
+function filterLibName(){return filterLibId?((views.find(v=>v.Id===filterLibId)||{}).Name||''):'';}
 function renderHome(data){
   const first=(data.latest&&data.latest[0])||(data.views&&data.items&&data.items[0]);
   let html='';
@@ -1085,36 +1106,43 @@ function buildDemo(){
 let demoData=buildDemo();
 async function loadHome(){
   if(cfg.demo){
-    views=demoData.views;renderNav();
-    const latest=[...demoData.movies.slice(0,6),demoData.series];
+    views=demoData.views;
+    const only=filterLibId?(demoData.byView[filterLibId]||[]):null;
+    const latest=only?only:[...demoData.movies.slice(0,6),demoData.series];
     const resume=[demoData.movies[0],demoData.episodes[0]].map(it=>({...it,...(progress[it.Id]||{pos:900,duration:7200})}));
-    currentItems=[...latest,...Object.values(demoIndex)];
-    renderHome({views:demoData.views,byView:demoData.byView,latest,resume});return;
+    currentItems=only?[...only]:[...latest,...Object.values(demoIndex)];
+    renderNav();
+    renderHome({views:filterLibId?views.filter(v=>v.Id===filterLibId):views,
+      byView:filterLibId?{[filterLibId]:only}:demoData.byView,latest,resume:only?[]:resume});return;
   }
   if(!cfg.token){$('#content').innerHTML=emptyHtml('尚未连接后端服务','请确认 NAS 上的 home-cast-gateway 容器运行后刷新页面，或点击右上角「设置」查看状态。');return;}
   $('#content').innerHTML='<div style="padding:60px;text-align:center;color:var(--muted)"><div class="spinner"></div><div style="margin-top:14px">正在读取媒体库…</div></div>';
   try{
     const u=cfg.userId;
+    const libQ=filterLibQuery();
     const [vs,resume,latest]=await Promise.all([
       api('/Users/'+u+'/Views'),
-      api('/Users/'+u+'/Items/Resume?Limit=20&MediaTypes=Video').catch(()=>({Items:[]})),
-      api('/Users/'+u+'/Items?Recursive=true&IncludeItemTypes=Movie,Series&SortBy=DateCreated&SortOrder=Descending&Limit=18&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio').catch(()=>({Items:[]}))
+      api('/Users/'+u+'/Items/Resume?Limit=20&MediaTypes=Video'+libQ).catch(()=>({Items:[]})),
+      api('/Users/'+u+'/Items?Recursive=true&IncludeItemTypes=Movie,Series'+libQ+'&SortBy=DateCreated&SortOrder=Descending&Limit=18&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio').catch(()=>({Items:[]}))
     ]);
     views=vs.Items||[];
+    if(filterLibId&&!views.some(v=>v.Id===filterLibId))filterLibId='';
+    const shownViews=filterLibId?views.filter(v=>v.Id===filterLibId):views;
     const byView={};
-    await Promise.all(views.map(async v=>{
+    await Promise.all(shownViews.map(async v=>{
       try{const r=await api('/Users/'+u+'/Items?ParentId='+v.Id+'&Recursive=true&IncludeItemTypes=Movie,Series&Limit=24&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio&SortBy=DateCreated&SortOrder=Descending');byView[v.Id]=r.Items||[];}
       catch(e){byView[v.Id]=[];}
     }));
-    currentItems=[...views,...(resume.Items||[]),...(latest.Items||[])];
+    currentItems=[...shownViews,...(resume.Items||[]),...(latest.Items||[])];
     Object.values(byView).forEach(a=>currentItems.push(...a));
     renderNav();
-    renderHome({views,byView,latest:latest.Items||[],resume:(resume.Items||[]).filter(x=>!cfg.demo)});
+    renderHome({views:shownViews,byView,latest:latest.Items||[],resume:(resume.Items||[]).filter(x=>!cfg.demo)});
   }catch(e){
     $('#content').innerHTML=emptyHtml('连接失败',e.message+'。请检查服务器地址、路径前缀，或运行「连接诊断」定位问题。');
   }
 }
 async function loadLibrary(libId,name){
+  filterLibId=libId;
   currentCtx={view:'lib',libraryId:libId,libraryName:name};
   renderNav();
   if(cfg.demo){
@@ -1135,42 +1163,45 @@ async function loadLibrary(libId,name){
 async function loadSimpleView(view){
   currentCtx={view,libraryId:null,libraryName:''};renderNav();
   if(cfg.demo){
-    const items=view==='resume'?demoData.movies.slice(0,3):[...demoData.movies,...demoData.episodes.slice(0,2)];
+    const pool=filterLibId?(demoData.byView[filterLibId]||[]):null;
+    const items=pool?(view==='resume'?[]:pool):(view==='resume'?demoData.movies.slice(0,3):[...demoData.movies,...demoData.episodes.slice(0,2)]);
     currentItems=items;
-    $('#content').innerHTML='<div class="section-head"><h2>'+(view==='resume'?'继续观看':'最近添加')+'</h2></div>'
+    $('#content').innerHTML='<div class="section-head"><h2>'+(view==='resume'?'继续观看':'最近添加')+(filterLibName()?' · '+esc(filterLibName()):'')+'</h2></div>'
       +(view==='resume'?'<div class="resume-row">'+items.map(resumeCardHtml).join('')+'</div>':'<div class="grid">'+items.map(cardHtml).join('')+'</div>');
     bindCards();return;
   }
   $('#content').innerHTML='<div style="padding:60px;text-align:center;color:var(--muted)"><div class="spinner"></div></div>';
   try{
+    const libQ=filterLibQuery(), libName=filterLibName();
     const r=view==='resume'
-      ? await api('/Users/'+cfg.userId+'/Items/Resume?Limit=40&MediaTypes=Video')
-      : await api('/Users/'+cfg.userId+'/Items?Recursive=true&IncludeItemTypes=Movie,Series&SortBy=DateCreated&SortOrder=Descending&Limit=60&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio');
+      ? await api('/Users/'+cfg.userId+'/Items/Resume?Limit=40&MediaTypes=Video'+libQ)
+      : await api('/Users/'+cfg.userId+'/Items?Recursive=true&IncludeItemTypes=Movie,Series'+libQ+'&SortBy=DateCreated&SortOrder=Descending&Limit=60&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio');
     currentItems=r.Items||[];
-    $('#content').innerHTML='<div class="section-head"><h2>'+(view==='resume'?'继续观看':'最近添加')+'</h2><span class="sub">'+currentItems.length+' 项</span></div>'
+    $('#content').innerHTML='<div class="section-head"><h2>'+(view==='resume'?'继续观看':'最近添加')+(libName?' · '+esc(libName):'')+'</h2><span class="sub">'+currentItems.length+' 项</span></div>'
       +(currentItems.length?(view==='resume'?'<div class="resume-row">'+currentItems.map(resumeCardHtml).join('')+'</div>':'<div class="grid">'+currentItems.map(cardHtml).join('')+'</div>'):emptyHtml('暂无内容','当前没有匹配的条目'));
     bindCards();
   }catch(e){$('#content').innerHTML=emptyHtml('加载失败',e.message);}
 }
 function navigate(view,lib){
-  if(view==='home'){currentCtx={view:'home',libraryId:null,libraryName:''};renderNav();loadHome();}
+  if(view==='home'){filterLibId='';currentCtx={view:'home',libraryId:null,libraryName:''};renderNav();loadHome();}
   else if(view==='lib')loadLibrary(lib,(views.find(v=>v.Id===lib)||{}).Name||'媒体库');
   else loadSimpleView(view);
 }
 async function doSearch(q){
   if(!q.trim()){navigate('home');return;}
   if(cfg.demo){
-    const items=Object.values(demoIndex).filter(x=>(x.Name||'').toLowerCase().includes(q.toLowerCase())||(x.SeriesName||'').toLowerCase().includes(q.toLowerCase()));
+    const pool=filterLibId?(demoData.byView[filterLibId]||[]):Object.values(demoIndex);
+    const items=pool.filter(x=>(x.Name||'').toLowerCase().includes(q.toLowerCase())||(x.SeriesName||'').toLowerCase().includes(q.toLowerCase()));
     currentItems=items;
-    $('#content').innerHTML='<div class="section-head"><h2>搜索：'+esc(q)+'</h2><span class="sub">'+items.length+' 项</span></div>'
+    $('#content').innerHTML='<div class="section-head"><h2>搜索：'+esc(q)+(filterLibName()?' · '+esc(filterLibName()):'')+'</h2><span class="sub">'+items.length+' 项</span></div>'
       +(items.length?'<div class="grid">'+items.map(cardHtml).join('')+'</div>':emptyHtml('无结果','未找到匹配条目'));
     bindCards();return;
   }
   if(!cfg.token)return;
   try{
-    const r=await api('/Users/'+cfg.userId+'/Items?SearchTerm='+encodeURIComponent(q)+'&Recursive=true&IncludeItemTypes=Movie,Series&Limit=80&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio');
+    const r=await api('/Users/'+cfg.userId+'/Items?SearchTerm='+encodeURIComponent(q)+'&Recursive=true&IncludeItemTypes=Movie,Series'+filterLibQuery()+'&Limit=80&Fields=Overview,Genres,CommunityRating,ProductionYear,PrimaryImageAspectRatio');
     currentItems=r.Items||[];
-    $('#content').innerHTML='<div class="section-head"><h2>搜索：'+esc(q)+'</h2><span class="sub">'+currentItems.length+' 项</span></div>'
+    $('#content').innerHTML='<div class="section-head"><h2>搜索：'+esc(q)+(filterLibName()?' · '+esc(filterLibName()):'')+'</h2><span class="sub">'+currentItems.length+' 项</span></div>'
       +(currentItems.length?'<div class="grid">'+currentItems.map(cardHtml).join('')+'</div>':emptyHtml('无结果','未找到匹配条目'));
     bindCards();
   }catch(e){toast('搜索失败：'+e.message);}
