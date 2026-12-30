@@ -305,6 +305,12 @@ button.ctrl{display:inline-flex;align-items:center;justify-content:center;gap:5p
 .lib-chip.active{background:var(--accent);color:var(--on-accent);border-color:transparent;font-weight:700}
 .lib-filter-label{flex:0 0 auto;font-size:12px;color:var(--dim);white-space:nowrap}
 .lib-filter-sep{flex:0 0 auto;width:1px;height:18px;background:var(--line);margin:0 4px}
+.srv-select-wrap{position:relative;flex:0 0 auto;display:inline-flex;align-items:center}
+.srv-select-wrap::after{content:'▾';position:absolute;right:10px;top:50%;transform:translateY(-50%);font-size:10px;color:var(--dim);pointer-events:none}
+.srv-select-wrap.active::after{color:var(--on-accent)}
+.lib-chip.lib-select{appearance:none;-webkit-appearance:none;padding-right:28px;background-color:var(--panel);color:var(--muted);cursor:pointer}
+.lib-chip.lib-select.active{background-color:var(--accent);color:var(--on-accent);border-color:transparent;font-weight:700}
+.lib-chip.lib-select option{background:var(--panel);color:var(--text)}
 
 /* 手机端：底部导航 + 全宽内容 */
 @media(max-width:860px){
@@ -1061,16 +1067,18 @@ function renderLibFilter(){
   const chips=$('#libChips');if(!chips)return;
   const servers=scriptServers.length?scriptServers:[{code:'Jellyfin',protocol:'jellyfin'}];
   chips.innerHTML='<span class="lib-filter-label">服务器</span>'
-    +'<button class="lib-chip '+(!serverFilter?'active':'')+'" data-serverfilter="">全部</button>'
-    +servers.map(sv=>'<button class="lib-chip '+(serverFilter===sv.code?'active':'')+'" data-serverfilter="'+esc(sv.code)+'">'
-      +esc(sv.code)+'</button>').join('')
+    +'<span class="srv-select-wrap'+(serverFilter?' active':'')+'"><select id="srvFilter" class="lib-chip lib-select'+(serverFilter?' active':'')+'" aria-label="服务器筛选">'
+    +'<option value="">全部</option>'
+    +servers.map(sv=>'<option value="'+esc(sv.code)+'"'+(serverFilter===sv.code?' selected':'')+'>'+esc(sv.code)+'</option>').join('')
+    +'</select></span>'
     +'<span class="lib-filter-sep"></span>'
     +'<span class="lib-filter-label">媒体库</span>'
     +'<button class="lib-chip '+(!filterLibId?'active':'')+'" data-libfilter="">全部</button>'
     +views.map(v=>'<button class="lib-chip '+(filterLibId===v.Id?'active':'')+'" data-libfilter="'+esc(v.Id)+'">'
       +(v.CollectionType==='tvshows'?'▤ ':v.CollectionType==='movies'?'▣ ':'◫ ')+esc(v.Name)+'</button>').join('');
-  $$('#libChips [data-serverfilter]').forEach(b=>b.onclick=()=>{
-    serverFilter=b.dataset.serverfilter||'';currentServerCode='';
+  const srvSel=$('#srvFilter');
+  if(srvSel)srvSel.onchange=()=>{
+    serverFilter=srvSel.value||'';currentServerCode='';
     renderLibFilter();
     const q=($('#searchInput').value||'').trim();
     if(currentCtx.view==='lib'){
@@ -1079,7 +1087,7 @@ function renderLibFilter(){
     }else if(q)doSearch(q);
     else if(currentCtx.view==='resume'||currentCtx.view==='latest')loadSimpleView(currentCtx.view);
     else loadHome();
-  });
+  };
   $$('#libChips [data-libfilter]').forEach(b=>b.onclick=()=>{
     filterLibId=b.dataset.libfilter||'';
     if(currentCtx.view==='lib'){
