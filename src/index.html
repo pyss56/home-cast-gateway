@@ -116,9 +116,9 @@ a{color:inherit;text-decoration:none}
 .card:hover .play-hov{opacity:1}
 .play-circle{width:46px;height:46px;border-radius:50%;background:var(--accent);color:var(--on-accent);display:grid;place-items:center;font-size:19px;box-shadow:0 6px 20px rgba(0,0,0,.4)}
 .poster .badge{position:absolute;top:8px;left:8px;background:rgba(0,0,0,.72);border:1px solid rgba(255,255,255,.14);border-radius:6px;font-size:10px;padding:2px 7px;color:#dce6f8}
-/* 来源媒体库标签：左色条区分媒体库，海报右上角与续播条/详情共用 */
-.poster .lib-badge{position:absolute;top:8px;right:8px;max-width:calc(100% - 78px);background:rgba(0,0,0,.74);border:1px solid rgba(255,255,255,.14);border-left:3px solid var(--lib-c,var(--accent));border-radius:6px;font-size:10px;padding:2px 7px;color:#e8eefc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none}
-.resume-card .lib-badge,.chip.lib-chip-tag{display:inline-block;vertical-align:middle;margin-left:6px;padding:1px 6px;border-radius:5px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);border-left:2px solid var(--lib-c,var(--accent));font-size:10px;color:var(--muted);max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 来源服务器标签：左色条区分服务器，海报右下角与续播条/详情共用 */
+.poster .lib-badge{position:absolute;bottom:8px;right:8px;z-index:2;max-width:calc(100% - 16px);background:rgba(0,0,0,.78);border:1px solid rgba(255,255,255,.14);border-left:3px solid var(--lib-c,var(--accent));border-radius:6px;font-size:10px;line-height:1.4;padding:2px 7px;color:#e8eefc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none}
+.resume-card .lib-badge,.chip.lib-chip-tag{display:inline-block;vertical-align:middle;margin-left:6px;padding:1px 6px;border-radius:5px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);border-left:2px solid var(--lib-c,var(--accent));font-size:10px;color:var(--muted);max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .lib-badge:empty,.chip.lib-chip-tag:empty{display:none}
 .poster .prog{position:absolute;bottom:0;left:0;right:0;height:4px;background:rgba(128,128,128,.3)}
 .poster .prog i{display:block;height:100%;background:var(--accent)}
