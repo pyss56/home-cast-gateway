@@ -130,6 +130,13 @@ parse_cases = [
     ("快退30秒", {"action": "seek", "delta": -30}),
     ("快进5分钟", {"action": "seek", "delta": 300}),
     ("回到开头", {"action": "seek", "position": 0}),
+    # 直播频道口令（契约 v1.2）：强频道名特征，不误拦点歌/片库/晚会
+    ("用电视播放 CCTV-5", {"action": "live", "query": "CCTV-5", "transcode": True}),
+    ("播放 CCTV-5HD 原画", {"action": "live", "query": "CCTV-5HD", "transcode": False}),
+    ("换台到湖南卫视", {"action": "live", "query": "湖南卫视", "transcode": True}),
+    ("看江苏卫视直播", {"action": "live", "query": "江苏卫视", "transcode": True}),
+    ("打开 CGTN English", {"action": "live", "query": "CGTN English", "transcode": True}),
+    ("看湖南卫视跨年晚会", None),
     ("打开电视", None),
     ("播放晴天", None),
 ]
@@ -295,15 +302,45 @@ def json_dict_keys(func_name, require_ok=True):
 
 check("契约版本与 /health 声明一致",
       "'castApiVersion': '%s'" % CONTRACT["contractVersion"] in media_src)
-for fn, ep in (("_voice_cast", "voiceCast"), ("_dlna_control", "dlnaControl")):
+for fn, ep in (("_voice_cast", "voiceCast"), ("_dlna_control", "dlnaControl"),
+               ("_live_cast", "liveCast")):
     got = json_dict_keys(fn)
     spec = endpoints[ep]
-    check("/api/%s 成功响应覆盖契约" % ("voice/cast" if ep == "voiceCast" else "dlna/control"),
+    check("%s 成功响应覆盖契约" % spec["path"],
           set(spec["successResponse"].keys()) <= got
           and not (set(spec.get("forbiddenOnSuccess", [])) & got))
-for fn, fields in (("_voice_cast", cast_req), ("_dlna_control", ctrl_req)):
-    miss = [f for f in fields if ("req.get('%s')" % f) not in media_src]
+for fn, fields in (("_voice_cast", cast_req), ("_dlna_control", ctrl_req),
+                   ("_live_cast", set(endpoints["liveCast"]["request"].keys()))):
+    miss = [f for f in fields if ("'%s'" % f) not in media_src]
     check("%s 读取契约请求字段" % fn, not miss, "missing=%s" % miss)
+
+# ---- 3b. 直播口令端到端契约（独立 session，不影响既有调用计数） ----------------
+live_req = set(endpoints["liveCast"]["request"].keys())
+live_ok = set(endpoints["liveCast"]["successResponse"].keys())
+live_reply = {
+    "ok": True, "live": True, "channelId": "ch-cctv5", "channelName": "CCTV-5HD",
+    "display": "直播 · CCTV-5HD", "device": {"name": "客厅电视", "host": "192.0.2.10"},
+    "url": "http://127.0.0.1:18098/live/ch-cctv5/transcode.ts?quality=high",
+    "transcode": True, "options": {"mode": "high", "quality": "high"},
+}
+live_session = _FakeSession([(200, live_reply)])
+install_stubs(live_session)
+tv_live = load_tv_player()
+hass_live = _Hass()
+taken = asyncio.run(tv_live.handle_command(hass_live, "播放 CCTV-5HD", "speaker", cfg))
+live_call = live_session.calls[-1]
+check("直播口令被接管", taken is True)
+check("直播请求路径与字段",
+      live_call["url"] == cfg["tv_cast_base"] + endpoints["liveCast"]["path"]
+      and {"channelName", "transcode"} <= set(live_call["json"].keys()) <= live_req
+      and live_call["json"].get("channelName") == "CCTV-5HD"
+      and live_call["json"].get("transcode") is True, live_call)
+check("直播成功响应覆盖契约", set(live_reply.keys()) <= live_ok)
+check("直播成功事件", len(hass_live.bus.events) == 1
+      and hass_live.bus.events[0][1]["ok"] is True
+      and hass_live.bus.events[0][1]["response"]["live"] is True)
+check("直播确认播报文案",
+      tv_live.announce_text(live_reply) == "好的，正在电视上播放直播频道 CCTV-5HD")
 
 # ---- 4. 架构不变量 -----------------------------------------------------------
 tv_src = TV_PLAYER.read_text(encoding="utf-8")

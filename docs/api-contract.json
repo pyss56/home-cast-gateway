@@ -1,5 +1,5 @@
 {
-  "contractVersion": "1.1",
+  "contractVersion": "1.2",
   "owner": "home-cast-gateway",
   "consumer": "xiaomi_voice_bridge",
   "purpose": "语音桥与媒体/投屏服务之间唯一跨项目接口契约。双方只依赖本契约，不共享代码、不共享私有配置、不共享媒体库 ID。",
@@ -85,6 +85,42 @@
         "error": "string",
         "code": "string，可选"
       }
+    },
+    "liveCast": {
+      "method": "POST",
+      "path": "/api/live/cast",
+      "request": {
+        "channelId": "string，可选，Jellyfin TvChannel ID；与 channelName 二选一",
+        "channelName": "string，可选，频道名称（支持精确/包含匹配）",
+        "transcode": "boolean，默认 true；false 时直推 TS 零转码",
+        "quality": "string，可选：high | mid | low，仅转码档位生效",
+        "device": "string，可选，设备名子串",
+        "speaker": "string，可选，说话音箱实体 id/名称",
+        "room": "string，可选，音箱所在房间名"
+      },
+      "successResponse": {
+        "ok": true,
+        "live": true,
+        "channelId": "string",
+        "channelName": "string",
+        "display": "string，直播 · <频道名>",
+        "device": "object {name, host}",
+        "url": "string，电视直连 NAS 的直播流地址（/live/{id}/stream.ts 或 transcode.ts）",
+        "transcode": "boolean",
+        "options": "object，服务端实际生效的直播档位"
+      },
+      "forbiddenOnSuccess": ["error"],
+      "errorResponse": {
+        "ok": false,
+        "error": "string",
+        "code": "string，可选：channel_not_found | live_unsupported | live_no_seek"
+      },
+      "semantics": "网关从 Jellyfin /LiveTV/Channels 与 /Items/{id}/PlaybackInfo 获取频道与单播源；电视直连 NAS 拉流，不经手机中转。直播不做本地进度记录与 seek；停播/换台断开流即释放路由器 udpxy 连接，若上游打开 Jellyfin live stream 则调 /LiveStreams/Close。",
+      "companionEndpoints": {
+        "channels": "GET /api/live/channels?server=&refresh= 返回 {ok, channels, count, server}",
+        "directStream": "GET /live/{channelId}/stream.ts?server= 直推上游单播 TS",
+        "transcodeStream": "GET /live/{channelId}/transcode.ts?quality=&server= ffmpeg 转 H264/AAC TS"
+      }
     }
   },
   "haEvent": {
@@ -104,6 +140,7 @@
     "module": "custom_components/xiaomi_voice_bridge/tv_player.py",
     "parseCommand": {
       "play": "{action: 'play', query: string, transcode: boolean, kind?: 'movie' | 'series' | 'variety' | 'documentary' | 'anime'}",
+      "live": "{action: 'live', query: string（频道名）, transcode: boolean}（仅强频道名特征，避免误拦点歌与片库搜索）",
       "control": "{action: 'pause' | 'resume' | 'stop'}",
       "seek": "{action: 'seek', position: number} | {action: 'seek', delta: number}（可带「电视/投屏」也可不带片名，后端按设备/音箱房间定位该设备的投屏记录）",
       "noMatch": "null（不接管，交回点歌/家电/小爱原生）"
@@ -117,6 +154,7 @@
     "上游媒体源（绿联 /emby、Jellyfin）属媒体服务内部实现，变更不得破坏本契约。",
     "投屏进度由媒体服务从 NAS 实际输出流自记；DLNA 控制接口不返回播放进度，渲染器无需提供 GetPositionInfo。",
     "投屏记录按设备维度持久化在媒体服务状态目录 .last_cast.json（devices/speakers/rooms）；未指定设备时控制与 seek 按音箱所在房间定位该房间的设备记录，房间无记录时报错不串台，仅在无房间信息时回退全局最近一条。",
+    "电视直播仅投屏频道流：不写本地进度、拒绝 seek、不做自动续集；停播/换台时释放本机直播流与上游调谐器连接。",
     "新增请求字段必须可选并向后兼容；破坏性变更需提升 contractVersion 并双端同步。"
   ],
   "validation": {

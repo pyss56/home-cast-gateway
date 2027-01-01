@@ -2689,6 +2689,216 @@ def build_dlna_ffmpeg_cmd(path, opts, start=0.0, atrack=0, ass=None, burn=False)
     return cmd
 
 
+# ---------------- 电视直播（Jellyfin Live TV → 网关 TS 直通 / 转码投屏） ----------------
+# 直播没有本地片源文件，也不做进度记录、seek 或自动续集。
+# 电视直连 NAS 拉流；停播/换台断开流即释放路由器 udpxy 连接。
+LIVE_CHANNEL_TTL = 300.0
+LIVE_SOURCE_TTL = 60.0
+LIVE_CHANNEL_CACHE = {'ts': 0.0, 'server': '', 'channels': []}
+LIVE_SOURCE_CACHE = {}
+LIVE_SESSIONS = {}
+LIVE_LOCK = threading.Lock()
+
+
+def _live_group(name):
+    """按频道名推断分组，供前端分组展示（Jellyfin TvChannel 无 group-title 字段）。"""
+    n = str(name or '')
+    up = n.upper()
+    if '4K' in up:
+        return '4K'
+    if up.startswith('CCTV'):
+        return '央视'
+    if 'CGTN' in up:
+        return 'CGTN'
+    if any(k in n for k in ('江苏', '南京', '无锡', '苏州', '扬州', '常州', '徐州', '南通')):
+        return '江苏本地'
+    if '卫视' in n:
+        return '卫视'
+    if any(k in n for k in ('睛彩', '天元', '梨园', '武术', '文物', '法治', '都市',
+                            '生活时尚', '东方财经', '中国天气', '卡酷', '剧场', '国际')):
+        return '特色'
+    return '其他'
+
+
+def live_channels(server=None, refresh=False):
+    """从 Jellyfin 上游拉 LiveTV/Channels，返回规范化频道列表（缓存 5 分钟）。"""
+    up = resolve_upstream(server)
+    if not up.is_jellyfin:
+        return []
+    now = time.time()
+    with LIVE_LOCK:
+        c = LIVE_CHANNEL_CACHE
+        if (not refresh and c['channels'] and c['server'] == up.code
+                and now - float(c['ts'] or 0) < LIVE_CHANNEL_TTL):
+            return list(c['channels'])
+    try:
+        data = upstream_json('/LiveTV/Channels', timeout=12.0, server=up.code)
+    except Exception as e:
+        sys.stderr.write('live channels fetch failed: %s\n' % e)
+        with LIVE_LOCK:
+            return list(LIVE_CHANNEL_CACHE['channels']) if LIVE_CHANNEL_CACHE['server'] == up.code else []
+    out = []
+    for it in (data or {}).get('Items') or []:
+        if it.get('Type') != 'TvChannel':
+            continue
+        cid = str(it.get('Id') or '')
+        if not re.match(r'^[A-Za-z0-9_-]+$', cid):
+            continue
+        name = str(it.get('Name') or '').strip()
+        if not name:
+            continue
+        has_logo = bool((it.get('ImageTags') or {}).get('Primary'))
+        out.append({
+            'id': cid,
+            'name': name,
+            'number': str(it.get('ChannelNumber') or ''),
+            'group': _live_group(name),
+            'server': up.code,
+            'logo': ('/Items/%s/Images/Primary?server=%s'
+                     % (cid, urllib.parse.quote(up.code))) if has_logo else '',
+            'type': 'TvChannel',
+            'live': True,
+        })
+    out.sort(key=lambda x: (x['group'], x['name']))
+    with LIVE_LOCK:
+        LIVE_CHANNEL_CACHE.update({'ts': now, 'server': up.code, 'channels': out})
+    return list(out)
+
+
+def live_channel_source(channel_id, server=None, refresh=False):
+    """取频道实际单播源（PlaybackInfo.MediaSources[0].Path）与 mediaSourceId。"""
+    cid = str(channel_id or '').strip()
+    if not re.match(r'^[A-Za-z0-9_-]+$', cid):
+        raise VoiceCastError(400, '频道 ID 无效', 'bad_request')
+    up = resolve_upstream(server)
+    if not up.is_jellyfin:
+        raise VoiceCastError(400, '当前上游不支持直播', 'live_unsupported')
+    key = (up.code, cid)
+    if not refresh:
+        with LIVE_LOCK:
+            hit = LIVE_SOURCE_CACHE.get(key)
+        if hit and time.time() - float(hit[0] or 0) < LIVE_SOURCE_TTL:
+            return dict(hit[1])
+    try:
+        pi = upstream_json('/Items/%s/PlaybackInfo' % cid, timeout=12.0, server=up.code)
+    except Exception as e:
+        raise VoiceCastError(502, '获取直播源失败: %s' % e, 'live_source_failed')
+    if isinstance(pi, dict) and 'Items' in pi and 'MediaSources' not in pi:
+        pi = (pi.get('Items') or [{}])[0]
+    sources = (pi or {}).get('MediaSources') or []
+    src = next((s for s in sources if s.get('Path')), None)
+    if not src:
+        raise VoiceCastError(404, '频道无可用直播源', 'no_live_source')
+    path = str(src.get('Path') or '').strip()
+    u = urllib.parse.urlparse(path)
+    if u.scheme not in ('http', 'https') or not u.hostname:
+        raise VoiceCastError(502, '直播源地址无效', 'bad_live_source')
+    info = {
+        'channelId': cid,
+        'mediaSourceId': str(src.get('Id') or ''),
+        'path': path,
+        'playSessionId': str((pi or {}).get('PlaySessionId') or ''),
+        'requiresClosing': bool(src.get('RequiresClosing')),
+        'server': up.code,
+    }
+    with LIVE_LOCK:
+        LIVE_SOURCE_CACHE[key] = (time.time(), info)
+    return dict(info)
+
+
+def live_close_stream(info):
+    """若上游打开了 Jellyfin live stream，停播时调 /LiveStreams/Close 释放调谐器。"""
+    if not isinstance(info, dict) or not info.get('liveStreamId'):
+        return False
+    try:
+        q = urllib.parse.urlencode({'liveStreamId': str(info['liveStreamId'])})
+        upstream_request('/LiveStreams/Close?' + q, 'POST', server=info.get('server'))
+        return True
+    except Exception as e:
+        sys.stderr.write('live close stream failed: %s\n' % e)
+        return False
+
+
+def live_stop_channel(channel_id):
+    """停播/换台时终止该频道在本机的所有直播流会话，释放 udpxy 连接。"""
+    cid = str(channel_id or '')
+    stopped = 0
+    with LIVE_LOCK:
+        for key, sess in list(LIVE_SESSIONS.items()):
+            if key[1] == cid:
+                sess['stopped'] = True
+                proc = sess.get('proc')
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                stopped += 1
+    return stopped
+
+
+def build_live_ffmpeg_cmd(url, opts):
+    """直播实时流转 H264 + AAC MPEG-TS（无字幕/无 seek，低延迟，纯函数便于单测）。"""
+    opts = normalize_cast_options(opts)
+    quality = opts.get('quality') if opts.get('mode') in ('high', 'mid', 'low') else 'high'
+    scale = {'high': 'scale_qsv=format=nv12',
+             'mid': 'scale_qsv=w=1280:h=720:format=nv12',
+             'low': 'scale_qsv=w=854:h=480:format=nv12'}.get(quality, 'scale_qsv=format=nv12')
+    gq = {'high': '23', 'mid': '25', 'low': '27'}.get(quality, '23')
+    return [
+        FFMPEG, '-hide_banner', '-loglevel', 'error',
+        '-hwaccel', 'qsv', '-hwaccel_output_format', 'qsv',
+        '-fflags', 'nobuffer', '-rw_timeout', '15000000',
+        '-i', str(url),
+        '-map', '0:v:0', '-map', '0:a:0?',
+        '-vf', scale,
+        '-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', gq,
+        '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
+        '-f', 'mpegts', 'pipe:1',
+    ]
+
+
+def live_stream_url(base, channel_id, transcode=False, quality='high', server=''):
+    """生成电视直连 NAS 的直播流地址（带签名）；直播不做进度/seek。"""
+    base = (base or DLNA_STREAM_BASE).strip().rstrip('/')
+    cid = urllib.parse.quote(str(channel_id), safe='')
+    if transcode:
+        path = '/live/%s/transcode.ts' % cid
+        extra = 'quality=%s' % urllib.parse.quote(str(quality or 'high'))
+    else:
+        path = '/live/%s/stream.ts' % cid
+        extra = ''
+    if server:
+        extra = (extra + '&' if extra else '') + 'server=' + urllib.parse.quote(str(server))
+    return signed_stream_url(base, path, extra)
+
+
+def dlna_send_live_play(ctrl, svc, channel, stream_url):
+    """向渲染器下发直播频道 SetAVTransportURI + Play。"""
+    ctrl = str(ctrl or '')
+    svc = str(svc or _DLNA_AVT_SVC)
+    title = str((channel or {}).get('name') or '电视直播')
+    proto = 'http-get:*:video/mpeg:DLNA.ORG_PN=MPEG_TS_HD_NA;DLNA.ORG_OP=01;DLNA.ORG_CI=0'
+    meta = (
+        '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+        'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+        'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">'
+        '<item id="0" parentID="-1" restricted="1">'
+        '<dc:title>%s</dc:title>'
+        '<upnp:class>object.item.videoItem</upnp:class>'
+        '<res protocolInfo="%s">%s</res>'
+        '</item></DIDL-Lite>'
+    ) % (xml_escape('直播 · ' + title), proto, xml_escape(stream_url))
+    set_args = (
+        '<InstanceID>0</InstanceID>'
+        '<CurrentURI>%s</CurrentURI>'
+        '<CurrentURIMetaData>%s</CurrentURIMetaData>'
+    ) % (xml_escape(stream_url), xml_escape(meta))
+    soap_call(ctrl, svc, 'SetAVTransportURI', set_args)
+    soap_call(ctrl, svc, 'Play', '<InstanceID>0</InstanceID><Speed>1</Speed>')
+    return {'url': stream_url, 'title': title}
+
+
 _DLNA_AVT_SVC = 'urn:schemas-upnp-org:service:AVTransport:1'
 
 
@@ -3753,7 +3963,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         'upstream': UPSTREAM, 'upstreamMode': UPSTREAM_MODE,
                         'defaultCode': DEFAULT_UPSTREAM_CODE,
                         'servers': [u.view() for u in UPSTREAM_SERVERS.values()],
-                        'castApiVersion': '1.1', 'transcoder': 'h264_qsv'})
+                        'castApiVersion': '1.2', 'transcoder': 'h264_qsv'})
             return
         if path == '/api/auth':
             authed = (not auth_enabled()) or self._cookie_auth() or self._api_key_ok()
@@ -3801,6 +4011,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         'streamBase': self._stream_base(ext), 'external': ext,
                         'publicBase': PUBLIC_STREAM_BASE,
                         'lanBase': DLNA_STREAM_BASE})
+            return
+        if path == '/api/live/channels':
+            self._live_channels_get(urllib.parse.parse_qs(query))
+            return
+        m = re.match(r'^/live/([A-Za-z0-9_-]+)/stream\.ts/?$', path)
+        if m:
+            self._live_stream(m.group(1), urllib.parse.parse_qs(query), transcode=False)
+            return
+        m = re.match(r'^/live/([A-Za-z0-9_-]+)/transcode\.ts/?$', path)
+        if m:
+            self._live_stream(m.group(1), urllib.parse.parse_qs(query), transcode=True)
             return
         if path == '/api/voice/bindings':
             self._voice_bindings_get()
@@ -3919,13 +4140,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == '/api/play/progress':
             self._play_progress_post(data)
             return
-        if path in ('/api/dlna/play', '/api/voice/cast', '/api/dlna/control', '/api/voice/bindings'):
+        if path in ('/api/dlna/play', '/api/voice/cast', '/api/dlna/control',
+                    '/api/voice/bindings', '/api/live/cast'):
             try:
                 req = json.loads(data.decode('utf-8')) if data else {}
             except Exception:
                 req = {}
             if path == '/api/voice/cast':
                 self._voice_cast(req)
+            elif path == '/api/live/cast':
+                self._live_cast(req)
             elif path == '/api/dlna/control':
                 self._dlna_control(req)
             elif path == '/api/voice/bindings':
@@ -4854,6 +5078,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         try:
             target = resolve_cast_target(req)
+            live_rec = target.get('record') or {}
+            is_live = bool(live_rec.get('live')) or bool(req.get('live'))
+            if is_live and act == 'seek':
+                raise VoiceCastError(400, '直播不支持进度跳转', 'live_no_seek')
             if act == 'seek':
                 info = self._dlna_seek_info(req, target)
                 self._json({'ok': True, 'action': 'seek',
@@ -4876,6 +5104,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 session_resume_host(host)
             elif act == 'stop':
                 session_stop_host(host)
+                if is_live:
+                    live_stop_channel(live_rec.get('channelId'))
             dev_info = {'name': dev.get('name') or '', 'host': host}
             self._json({'ok': True, 'action': act, 'device': dev_info})
             access_log(self.client_address[0], 'POST', '/api/dlna/control', 200,
@@ -4888,6 +5118,193 @@ class Handler(http.server.BaseHTTPRequestHandler):
             sys.stderr.write('dlna control failed: %s\n' % e)
             self._json({'ok': False, 'error': '电视控制失败: %s' % e, 'code': 'control_failed'}, 502)
             access_log(self.client_address[0], 'POST', '/api/dlna/control', 502, str(e)[:120])
+
+    def _live_channels_get(self, q):
+        """返回 Jellyfin Live TV 频道列表（可按 server / refresh 指定）。"""
+        server = (q.get('server') or [''])[0] or (self.headers.get('X-Upstream-Code') or '').strip()
+        refresh = str((q.get('refresh') or [''])[0]).strip().lower() in ('1', 'true', 'yes')
+        try:
+            channels = live_channels(server, refresh=refresh)
+        except Exception as e:
+            self._json({'ok': False, 'error': str(e)}, 502)
+            return
+        self._json({'ok': True, 'channels': channels, 'count': len(channels),
+                    'server': server or DEFAULT_UPSTREAM_CODE})
+
+    def _live_cast(self, req):
+        """直播投屏：频道 ID/名称 → Jellyfin PlaybackInfo → 电视直连 NAS 拉 TS 流。"""
+        cid = str(req.get('channelId') or req.get('id') or '').strip()
+        name = str(req.get('channelName') or req.get('name') or '').strip()
+        server = str(req.get('server') or '').strip()
+        if not cid and name:
+            pool = live_channels(server)
+            hit = next((c for c in pool if c['name'] == name), None)
+            if not hit:
+                hit = next((c for c in pool if name.lower() in c['name'].lower()), None)
+            if not hit:
+                self._json({'ok': False, 'error': '未找到频道: %s' % name,
+                            'code': 'channel_not_found'}, 404)
+                return
+            cid, server, name = hit['id'], hit['server'], hit['name']
+        if not cid:
+            self._json({'ok': False, 'error': '缺少 channelId 或频道名',
+                        'code': 'bad_request'}, 400)
+            return
+        # 直播 quality 仅在转码档位生效；transcode=False 时不传 quality，
+        # 避免 normalize_cast_options 的 quality 优先级把 direct 覆盖成转码档。
+        opts = normalize_cast_options({
+            'transcode': _as_bool(req.get('transcode'), True),
+            'subtitleMode': 'off',
+        })
+        if opts['transcode']:
+            q = str(req.get('quality') or 'high').strip().lower()
+            if q in ('high', 'mid', 'low'):
+                opts['quality'] = q
+                opts['mode'] = q
+        want_dev = str(req.get('device') or '').strip()
+        speaker = str(req.get('speaker') or '').strip()
+        room = str(req.get('room') or '').strip()
+        ctrl = str(req.get('controlURL') or '').strip()
+        svc = str(req.get('avTransportService') or _DLNA_AVT_SVC)
+        try:
+            src = live_channel_source(cid, server=server)
+            if not name:
+                name = next((c['name'] for c in live_channels(src['server'])
+                             if c['id'] == cid), cid)
+            if not room and speaker:
+                room = _speaker_room(_cast_store_snapshot(), speaker)
+            if ctrl:
+                host = urllib.parse.urlparse(ctrl).hostname or ''
+                if not re.match(r'^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)', host):
+                    raise VoiceCastError(400, '仅允许局域网设备', 'bad_device')
+                dev = {'name': str(req.get('deviceName') or ''), 'host': host,
+                       'controlURL': ctrl, 'avTransportService': svc}
+            else:
+                dev = pick_cast_device_for_room(want_dev, room)
+            base = DLNA_STREAM_BASE
+            stream = live_stream_url(base, cid, opts['transcode'], opts['quality'], src['server'])
+            out = dlna_send_live_play(dev.get('controlURL'),
+                                      dev.get('avTransportService') or _DLNA_AVT_SVC,
+                                      {'name': name}, stream)
+            dev_info = {'name': dev.get('name') or '', 'host': dev.get('host') or ''}
+            remember_cast_context('live-' + cid, {
+                'uid': int(_default_uid()),
+                'speaker': speaker,
+                'device': dev_info['host'],
+                'deviceName': dev_info['name'],
+                'room': room,
+                'controlURL': dev.get('controlURL') or '',
+                'avService': dev.get('avTransportService') or _DLNA_AVT_SVC,
+                'title': name,
+                'display': '直播 · ' + name,
+                'position': 0.0,
+                'duration': 0.0,
+                'live': True,
+                'channelId': cid,
+                'channelName': name,
+                'server': src['server'],
+                'source': 'live_cast',
+                'streamBase': base,
+                'transcode': opts['transcode'],
+                'mode': opts['mode'],
+                'quality': opts['quality'],
+            })
+            self._json({'ok': True, 'live': True, 'channelId': cid, 'channelName': name,
+                        'display': '直播 · ' + name, 'device': dev_info,
+                        'url': out['url'], 'transcode': opts['transcode'], 'options': opts})
+            access_log(self.client_address[0], 'POST', '/api/live/cast', 200,
+                       'channel=%s dev=%s %s room=%s speaker=%s' % (
+                           name, dev_info['name'],
+                           'transcode' if opts['transcode'] else 'direct',
+                           room or '-', speaker or '-'))
+        except VoiceCastError as e:
+            self._json({'ok': False, 'error': str(e), 'code': e.code}, e.status)
+            access_log(self.client_address[0], 'POST', '/api/live/cast', e.status, str(e)[:120])
+        except Exception as e:
+            sys.stderr.write('live cast failed: %s\n' % e)
+            self._json({'ok': False, 'error': '直播投屏失败: %s' % e, 'code': 'cast_failed'}, 502)
+            access_log(self.client_address[0], 'POST', '/api/live/cast', 502, str(e)[:120])
+
+    def _live_stream(self, channel_id, q, transcode=False):
+        """直播 TS 流：直推上游单播源或 ffmpeg 转 H264/AAC；电视断开即释放 udpxy 连接。"""
+        cli = self.client_address[0]
+        server = (q.get('server') or [''])[0] or (self.headers.get('X-Upstream-Code') or '').strip()
+        try:
+            src = live_channel_source(channel_id, server=server)
+        except VoiceCastError as e:
+            self._json({'ok': False, 'error': str(e), 'code': e.code}, e.status)
+            return
+        opts = normalize_cast_options({'transcode': transcode,
+                                       'quality': (q.get('quality') or ['high'])[0]})
+        do_transcode = bool(transcode and opts['transcode'])
+        sess = {'channelId': channel_id, 'cli': cli, 'start_ts': time.time(),
+                'path': src['path'], 'transcode': do_transcode, 'stopped': False, 'proc': None}
+        with LIVE_LOCK:
+            LIVE_SESSIONS[(cli, channel_id)] = sess
+        self.send_response(200)
+        self.send_header('Content-Type', 'video/mpeg')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('transferMode.dlna.org', 'Streaming')
+        self.send_header('Connection', 'close')
+        self.close_connection = True
+        self._cors()
+        self.end_headers()
+        proc = None
+        t_err = None
+        try:
+            if do_transcode:
+                proc = subprocess.Popen(build_live_ffmpeg_cmd(src['path'], opts),
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                sess['proc'] = proc
+
+                def _drain_err():
+                    try:
+                        for _ in proc.stderr:
+                            pass
+                    except Exception:
+                        pass
+
+                t_err = threading.Thread(target=_drain_err, daemon=True)
+                t_err.start()
+                while True:
+                    chunk = proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            else:
+                req = urllib.request.Request(src['path'], headers={'User-Agent': 'home-cast-gateway'})
+                with urllib.request.urlopen(req, context=SSL_CTX, timeout=30) as r:
+                    while True:
+                        chunk = r.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError,
+                urllib.error.URLError, socket.timeout):
+            pass
+        finally:
+            with LIVE_LOCK:
+                if LIVE_SESSIONS.get((cli, channel_id)) is sess:
+                    LIVE_SESSIONS.pop((cli, channel_id), None)
+            if proc is not None:
+                try:
+                    if not sess['stopped']:
+                        proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                if t_err is not None:
+                    t_err.join(timeout=2)
+            live_close_stream(src)
+            access_log(cli, 'GET', '/live/' + channel_id, 200,
+                       'LIVE mode=%s q=%s src=%s' % (
+                           'transcode' if do_transcode else 'direct',
+                           opts['quality'], src['path'][:60]))
 
     def _dlna_stream(self, item, q):
         """给电视的标准 TS 流：按 Web 端设置的档位/音轨/字幕生成，边转边推。

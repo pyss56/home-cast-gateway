@@ -19,6 +19,8 @@
 | 哑渲染器自动下一集（继承投屏设置） | ❌ | ✅ 流结束由服务端推下一集 |
 | 投屏后 Web 停播、进度不侵入播放服务器 | ❌ | ✅ 本地 `.play_progress.json` |
 | 中文口语选集、音箱→档案映射、电视插座联动 | ❌ | 与 `xiaomi_voice_bridge` 契约衔接 |
+| 电视直播频道扫描、单播源与 EPG | ✅（Jellyfin Live TV + m3u tuner） | 复用 Jellyfin，不自建频道库 |
+| 直播频道 TS 直通/转码、语音换台、停播释放流 | ❌ | ✅ `/api/live/*`（不做进度与 seek） |
 
 语音桥像配 Subsonic 一样只需 `tv_cast_base` + `tv_cast_api_key` 两项；上游是 Jellyfin 还是绿联由 NAS `.env` 的 `UPSTREAM_MODE` 决定，语音桥零感知。**什么时候可以退掉 18098**：电视侧换成可安装客户端（Jellyfin App / 盒子 / Chromecast 等），或上游 DLNA 插件成熟到能稳定指定档位与自动续集。
 
@@ -36,28 +38,40 @@
 - **页面管理服务器**：设置弹窗「多服务器管理」可按编码新增、编辑、删除、设为默认；保存前校验连通性与凭据，密钥只写 `.env` 不下发浏览器，保存后后端自重启生效。旧「默认媒体服务器」表单仍兼容。
 - **剧集折叠**：首页「最近添加」、侧栏「最近添加」、媒体库页与搜索均只查询 `Movie,Series`，不把 `Episode` 平铺到海报墙/搜索结果里：电视剧按**剧**折叠为一张卡片，点进详情页再按分季查看分集并播放。「继续观看」仍按分集显示「剧名 · 分集名」，便于精确到集续播。
 
+## 电视直播（Live TV → DLNA）
+
+Jellyfin 的 m3u tuner 负责频道扫描与 EPG（江苏电信 IPTV 组播源经路由器 udpxy 转单播，清单由 `https://<DDNS 域名>/iptv/jsitv.m3u` 提供，当前 118 个频道）；网关负责把频道推到电视，**不自建频道库、不经手机中转**。
+
+- **Web 频道页**：侧栏「电视直播」按分组（4K / 央视 / CGTN / 江苏本地 / 卫视 / 特色 / 其他）展示频道卡片与台标，支持搜索过滤、刷新频道、暂停/继续/停止投屏。投屏弹窗可选「原画直推 TS（零转码）」或「NAS 转码 1080p/720p/480p + AAC（默认，兼容性最好，可解 MP2 音频）」。
+- **接口**：
+  - `GET /api/live/channels?server=&refresh=`：拉 Jellyfin `/LiveTV/Channels` 并规范化（缓存 5 分钟）；仅 `jellyfin` 协议上游支持，绿联不提供直播。
+  - `POST /api/live/cast`：入参 `channelId` 或 `channelName`、`transcode`（默认 true）、`quality`、`device`/`speaker`/`room`；后端从 `/Items/{id}/PlaybackInfo` 取单播源，按设备/房间定位电视，下发 `SetAVTransportURI` + `Play`，并把记录写入 `.last_cast.json`（`live: true`）。
+  - `GET /live/{channelId}/stream.ts`：直推上游单播 TS；`GET /live/{channelId}/transcode.ts?quality=`：QSV 转 H.264/AAC TS（低延迟、无字幕/无 seek）。两条流均带签名鉴权，电视直连 NAS 拉流。
+  - `POST /api/dlna/control`：`pause`/`resume`/`stop` 对直播记录生效；`seek` 返回 400 `live_no_seek`；`stop` 终止本机直播流会话、释放路由器 udpxy 连接，若上游打开了 Jellyfin live stream 则调 `POST /LiveStreams/Close`。
+- **直播语义**：不写本地进度、不做自动续集、不做 seek；换台即向同一电视重新下发新频道流。语音口令「播放 CCTV-5」「换台到湖南卫视」「看江苏卫视直播」由语音桥按强频道名特征识别为 `action=live`，调用 `/api/live/cast` 并播报确认。
+
 ## 目录
 
 | 路径 | 说明 |
 |---|---|
-| `src/media_server.py` | 后端工作副本（HTTP 服务、Jellyfin/绿联上游切换、独立鉴权、QSV 转码、字幕抽取/烧录、DLNA 投屏、自动下一集、语音投屏、投屏停播、`/api/tracks`、本地进度） |
-| `src/index.html` | 前端工作副本（单页 Web 播放器，登录弹窗、401 拦截、公网播放链接、Web 进度同步） |
+| `src/media_server.py` | 后端工作副本（HTTP 服务、Jellyfin/绿联上游切换、独立鉴权、QSV 转码、字幕抽取/烧录、DLNA 投屏、自动下一集、语音投屏、投屏停播、电视直播 TS 直通/转码、`/api/tracks`、本地进度） |
+| `src/index.html` | 前端工作副本（单页 Web 播放器，登录弹窗、401 拦截、公网播放链接、Web 进度同步、电视直播频道页） |
 | `Dockerfile` | 容器镜像：从 `jellyfin/jellyfin:12.4` 取 QSV 版 ffmpeg，基于 `debian:trixie-slim` 运行（当前生产部署方式） |
 | `docker-compose.yml` | Compose 部署：host 网络、`/dev/dri` 透传、`/data` 配置状态卷与媒体只读挂载 |
 | `.dockerignore` | 构建上下文排除 `.env`、`snapshots/`、`TODO.md`、测试与工具等非镜像内容 |
 | `.github/workflows/docker.yml` | GitHub Actions：推送/PR 时构建镜像，非 PR 自动推送 GHCR（`ghcr.io/<owner>/<repo>`，标签含分支、tag、sha、latest） |
-| `docs/api-contract.json` | 与 `../xiaomi_voice_bridge` 之间的版本化投屏接口契约（v1.1，本服务为所有者） |
+| `docs/api-contract.json` | 与 `../xiaomi_voice_bridge` 之间的版本化投屏接口契约（v1.2，本服务为所有者） |
 | `tests/` | 后端端到端测试（跑在 NAS 独立实例 18099 + 假 SOAP 上，不碰线上）、前端 Playwright 测试与跨项目联合契约测试 |
 | `tools/` | NAS 文件读写与远程执行封装（`nas.mjs` / `nas_get.mjs` / `nas_put.mjs`）、HA WebSocket 调用、绿联登录/上报探测脚本 |
 | `snapshots/` | 本地冻结的线上版本快照（已忽略，不入库），仅用于本地对比/回滚参考 |
 | `TODO.md` | 待办主清单（仅本地保留，已加入 `.gitignore` 不随仓库发布） |
 
-## 版本状态（2026-12-30）
+## 版本状态（2027-01-01）
 
 | 位置 | media_server.py | index.html |
 |---|---|---|
-| 线上 NAS（Docker 容器 `home-cast-gateway`） | `32edd8d7eb2d345832e9dc4d46ccf3c5`（已上线） | `2eafbe7c0325c585093c790c658a246f`（已上线） |
-| `src/` 工作副本 | `32edd8d7eb2d345832e9dc4d46ccf3c5`（与线上一致） | `2eafbe7c0325c585093c790c658a246f`（与线上一致） |
+| 线上 NAS（Docker 容器 `home-cast-gateway`） | `acd245370150059f36538b5edb35692a`（已上线，电视直播 v1.2） | `96b3872a0916faac7e7ede879d39b522`（已上线，直播频道页） |
+| `src/` 工作副本 | `acd245370150059f36538b5edb35692a`（与线上一致） | `96b3872a0916faac7e7ede879d39b522`（与线上一致） |
 | `snapshots/` | `_live_media_server.py`（切 Jellyfin 前的线上备份）、`_media_server_current.py` | `_live_index.html`、`_index_current.html` |
 
 ## 部署
@@ -124,7 +138,7 @@ UPSTREAM_PROGRESS_REPORT=0
 语音桥对接（可选）：在 HA 配置根 `xiaomi_voice_bridge_site.json` 写入 `{"tv_cast_base": "http://<NAS_IP>:18098", "tv_cast_api_key": "<VOICE_API_KEY>"}`，重启 HA。
 
 配置只在 NAS 的数据目录 `/path/to/home-cast-gateway/data/.env`（`chmod 600`）：
-- **本项目独立鉴权**：`WEB_PASSWORD`（访问口令，空 = 不启用，仅内网测试；设置后全路由门禁 + HttpOnly Cookie + 流签名）、`VOICE_API_KEY`（语音桥/HA 程序调用 `/api/voice/cast`、`/api/dlna/control` 的 `X-API-Key`）、`PUBLIC_STREAM_BASE`（可选，公网流地址前缀）、`PUBLIC_HOSTS`（可选，额外公网主机名）、`STREAM_SIGN_TTL`（默认 12h，媒体流/电视投屏链接）、`CAST_LINK_SIGN_TTL`（默认 2h，公网分享链接，自动收敛不超过 `STREAM_SIGN_TTL`）、`AUTH_SECRET`（可选，留空由口令派生）
+- **本项目独立鉴权**：`WEB_PASSWORD`（访问口令，空 = 不启用，仅内网测试；设置后全路由门禁 + HttpOnly Cookie + 流签名）、`VOICE_API_KEY`（语音桥/HA 程序调用 `/api/voice/cast`、`/api/live/cast`、`/api/dlna/control` 的 `X-API-Key`）、`PUBLIC_STREAM_BASE`（可选，公网流地址前缀）、`PUBLIC_HOSTS`（可选，额外公网主机名）、`STREAM_SIGN_TTL`（默认 12h，媒体流/电视投屏链接）、`CAST_LINK_SIGN_TTL`（默认 2h，公网分享链接，自动收敛不超过 `STREAM_SIGN_TTL`）、`AUTH_SECRET`（可选，留空由口令派生）
 - **页面配置上游**：设置弹窗「媒体服务器配置」可选择 `Jellyfin` / `绿联影音中心`，填写 URL、账号、密码或 Jellyfin API Key；保存前先校验连通与凭据，成功后原子更新 `.env` 并原地重启后端生效。密钥只写不回显（GET `/api/upstream` 只返回地址、账号和是否已配置密钥，留空表示沿用已保存值）；启用 `WEB_PASSWORD` 时仅网页登录态可保存，并拒绝跨站请求。
 - **上游 Jellyfin**：`UPSTREAM_MODE=jellyfin`、`JELLYFIN_BASE`、`JELLYFIN_API_KEY`（或 `JELLYFIN_PASSWORD` + `JELLYFIN_USERNAME` 账号密码登录）、`JELLYFIN_USER_ID`、`JELLYFIN_USERNAME`、`JELLYFIN_PATH_MAP`（媒体路径映射，见下）
 - **上游绿联回退**：`UPSTREAM_MODE=ugreen`、`UGREEN_BASE`、`UGREEN_USER`、`UGREEN_PASS`
@@ -176,10 +190,11 @@ Jellyfin 容器内媒体路径到运行环境可读路径的映射由部署侧 `
 - 签名与鉴权专项：`python3 tests/test_stream_sign.py`（自动在临时目录生成假 `.env`，纯离线验证 HMAC 覆盖路径/查询参数/过期时间、`CAST_LINK_SIGN_TTL`、401 门禁、登录 Cookie；设 `UGW_SIGN_HTTP=1` 可加跑本地 HTTP 端到端用例）。
 - 页面配置上游：`python3 tests/test_upstream_config.py`（离线假上游验证 `.env` 原子更新/备份、Jellyfin API Key 与账号密码、绿联账号密码校验、`/api/upstream` GET 不泄露密钥、错误凭据不落盘）。
 - 多服务器按编码：`python3 tests/test_multi_upstream.py`（离线假上游验证 `UPSTREAM_SERVERS` 多服务器解析与旧单服务器兼容、协议名唯一性规则、`X-Upstream-Code` 与 `?server=` 路由、`/api/upstream` 增删改默认与密钥不回显）。
+- 电视直播：`python3 tests/test_live_tv.py`（离线假上游 + 假渲染器验证频道规范化与分组、PlaybackInfo 单播源提取、TS 直推、QSV 转码命令、直播投屏与按房间记录、seek 拒绝、stop 释放会话、不写本地进度）。
 
 ## 与语音桥的衔接契约
 
-`xiaomi_voice_bridge` 只做口令解析、HTTP 调用和 HA 事件，本服务负责搜索选片、DLNA 发现/控制、转码/字幕与进度。唯一衔接面是 `docs/api-contract.json`（v1.1：`/api/voice/cast`、`/api/dlna/control`、`xiaomi_voice_bridge_tv_result`、可选 `X-API-Key`；DLNA 控制不返回进度，进度由 NAS 流输出自记）。`/api/voice/cast` 支持可选 `kind`（movie/series/variety/documentary/anime）用于同名条目类型偏好；片名被听错（如「两清十五日」→《两京十五日》）时按局部片段回查 + 相似度兜底；剧集/综艺按季集解析，缺失 `IndexNumber` 的分集用名称 `SxxExx` 恢复。`/api/dlna/control` 支持 `action=seek`（`position` 绝对秒 / `delta` 相对秒），投屏记录按**设备维度**分档持久化在状态目录 `.last_cast.json`（`devices` 每台电视保留自己的条目/档位/进度，`speakers`/`rooms` 记录音箱→房间→设备映射）；未指定 `device` 时按触发音箱所在房间定位该房间电视（语音桥按 HA 区域解析后随请求传 `room`，缺省用历史音箱映射），暂停/继续/停止/跳转都只作用于该房间设备，房间无投屏记录时返回 404 `no_cast` 而不串台；仅当请求完全没有设备/音箱/房间信息时才回退全局最近一条。若记录是原画直推（direct），非零跳转会改用「仅转音频」档（视频流 copy、不重编码）以便按起点裁剪，跳回 0 秒仍保持 direct。`/api/voice/cast` 也接受可选 `room`，首次投屏即学习该房间的设备映射。后端地址 `tv_cast_base` 与密钥 `tv_cast_api_key` 通过 HA 配置根私有文件 `xiaomi_voice_bridge_site.json` 注入，两边不共享代码或私有配置；上游从绿联换 Jellyfin 属本服务内部变更，契约不变则语音桥零改动。联合冒烟测试：`python3 tests/test_voice_bridge_contract.py`。
+`xiaomi_voice_bridge` 只做口令解析、HTTP 调用和 HA 事件，本服务负责搜索选片、DLNA 发现/控制、转码/字幕与进度。唯一衔接面是 `docs/api-contract.json`（v1.2：`/api/voice/cast`、`/api/live/cast`、`/api/dlna/control`、`xiaomi_voice_bridge_tv_result`、可选 `X-API-Key`；DLNA 控制不返回进度，进度由 NAS 流输出自记，直播不做进度与 seek）。`/api/voice/cast` 支持可选 `kind`（movie/series/variety/documentary/anime）用于同名条目类型偏好；片名被听错（如「两清十五日」→《两京十五日》）时按局部片段回查 + 相似度兜底；剧集/综艺按季集解析，缺失 `IndexNumber` 的分集用名称 `SxxExx` 恢复。`/api/dlna/control` 支持 `action=seek`（`position` 绝对秒 / `delta` 相对秒），投屏记录按**设备维度**分档持久化在状态目录 `.last_cast.json`（`devices` 每台电视保留自己的条目/档位/进度，`speakers`/`rooms` 记录音箱→房间→设备映射）；未指定 `device` 时按触发音箱所在房间定位该房间电视（语音桥按 HA 区域解析后随请求传 `room`，缺省用历史音箱映射），暂停/继续/停止/跳转都只作用于该房间设备，房间无投屏记录时返回 404 `no_cast` 而不串台；仅当请求完全没有设备/音箱/房间信息时才回退全局最近一条。若记录是原画直推（direct），非零跳转会改用「仅转音频」档（视频流 copy、不重编码）以便按起点裁剪，跳回 0 秒仍保持 direct。`/api/voice/cast` 也接受可选 `room`，首次投屏即学习该房间的设备映射。直播口令按强频道名特征识别（如「播放 CCTV-5」「换台到湖南卫视」「看江苏卫视直播」），经 `/api/live/cast` 投屏并播报「好的，正在电视上播放直播频道 XXX」，不进入片库搜索。后端地址 `tv_cast_base` 与密钥 `tv_cast_api_key` 通过 HA 配置根私有文件 `xiaomi_voice_bridge_site.json` 注入，两边不共享代码或私有配置；上游从绿联换 Jellyfin 属本服务内部变更，契约不变则语音桥零改动。联合冒烟测试：`python3 tests/test_voice_bridge_contract.py`。
 
 ## 隐私与配置约定
 
