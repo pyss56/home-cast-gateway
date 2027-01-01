@@ -19,8 +19,8 @@
 | 哑渲染器自动下一集（继承投屏设置） | ❌ | ✅ 流结束由服务端推下一集 |
 | 投屏后 Web 停播、进度不侵入播放服务器 | ❌ | ✅ 本地 `.play_progress.json` |
 | 中文口语选集、音箱→档案映射、电视插座联动 | ❌ | 与 `xiaomi_voice_bridge` 契约衔接 |
-| 电视直播频道扫描、单播源与 EPG | ✅（Jellyfin Live TV + m3u tuner） | 复用 Jellyfin，不自建频道库 |
-| 直播频道 TS 直通/转码、语音换台、停播释放流 | ❌ | ✅ `/api/live/*`（不做进度与 seek） |
+| 电视直播频道扫描、单播源与 EPG | ✅（Jellyfin Live TV + m3u tuner） | 双源可切换：Jellyfin LiveTV 或直接解析 `jsitv.m3u` |
+| 直播频道 TS 直通/转码、网页 HLS 播放、语音换台、停播释放流 | ❌ | ✅ `/api/live/*`（不做进度与 seek） |
 
 语音桥像配 Subsonic 一样只需 `tv_cast_base` + `tv_cast_api_key` 两项；上游是 Jellyfin 还是绿联由 NAS `.env` 的 `UPSTREAM_MODE` 决定，语音桥零感知。**什么时候可以退掉 18098**：电视侧换成可安装客户端（Jellyfin App / 盒子 / Chromecast 等），或上游 DLNA 插件成熟到能稳定指定档位与自动续集。
 
@@ -38,24 +38,28 @@
 - **页面管理服务器**：设置弹窗「多服务器管理」可按编码新增、编辑、删除、设为默认；保存前校验连通性与凭据，密钥只写 `.env` 不下发浏览器，保存后后端自重启生效。旧「默认媒体服务器」表单仍兼容。
 - **剧集折叠**：首页「最近添加」、侧栏「最近添加」、媒体库页与搜索均只查询 `Movie,Series`，不把 `Episode` 平铺到海报墙/搜索结果里：电视剧按**剧**折叠为一张卡片，点进详情页再按分季查看分集并播放。「继续观看」仍按分集显示「剧名 · 分集名」，便于精确到集续播。
 
-## 电视直播（Live TV → DLNA）
+## 电视直播（m3u / Jellyfin 双源 → 网页 HLS + DLNA）
 
-Jellyfin 的 m3u tuner 负责频道扫描与 EPG（江苏电信 IPTV 组播源经路由器 udpxy 转单播，清单由 `https://<DDNS 域名>/iptv/jsitv.m3u` 提供，当前 118 个频道）；网关负责把频道推到电视，**不自建频道库、不经手机中转**。
+江苏电信 IPTV 组播源经路由器 udpxy 转单播（118 个频道，清单 `jsitv.m3u` 可通过 `https://<DDNS 域名>/iptv/jsitv.m3u` 提供）。网关支持**双直播源并可在 Web 设置页切换**：`jellyfin`（Jellyfin LiveTV/Channels + PlaybackInfo）或 `m3u`（直接解析本地 `jsitv.m3u` 或 HTTP(S) m3u 地址，频道 ID 以 `m3u-` 前缀与 Jellyfin 隔离）。网页播放与投屏都**不经手机中转**。
 
-- **Web 频道页**：侧栏「电视直播」按分组（4K / 央视 / CGTN / 江苏本地 / 卫视 / 特色 / 其他）展示频道卡片与台标，支持搜索过滤、刷新频道、暂停/继续/停止投屏。投屏弹窗可选「原画直推 TS（零转码）」或「NAS 转码 1080p/720p/480p + AAC（默认，兼容性最好，可解 MP2 音频）」。
+- **直播源配置**（设置弹窗「电视直播源与网页播放」）：选择源类型（`jellyfin` / `m3u`）、本地文件路径或 HTTP URL、网页播放默认模式（直推复制 / QSV 转码 H.264+AAC）与转码档位；支持「测试清单」「立即刷新频道」，保存后立即生效无需重启。本地路径限制在白名单目录（容器挂载 `/iptv`、状态目录 `/data` 及其 `iptv/` 子目录；直跑 NAS 进程时另含 `/volume1/docker/network/www/default/iptv`、`/volume1/docker/nginx/html/default/iptv`，可用 `LIVE_PLAYLIST_DIRS` 追加）；URL 仅允许 http/https 并拒绝元数据地址。配置保存在状态目录 `.live_config.json`（不入库）。
+- **Web 频道页**：侧栏「电视直播」按分组（4K / 央视 / CGTN / 江苏本地 / 江苏 / 卫视 / 特色 / 特色频道 / 教育 / 其他）展示频道卡片与台标，支持搜索、切换直播源、刷新频道；每张卡片提供「网页看」（浏览器内 HLS）与「投屏」（DLNA 到电视）两个入口。投屏弹窗可选「原画直推 TS（零转码）」或「NAS 转码 1080p/720p/480p + AAC（默认，兼容性最好，可解 MP2 音频）」。
+- **网页 HLS 播放**：后端 `GET /live/{channelId}/index.m3u8?hls=<sid>&mode=copy|transcode|mid|low&quality=` 按需启动一路 ffmpeg 输出 2 秒 TS 分片（`-c copy` 低 CPU 或 QSV 转码 + AAC），播放列表与分片 URL 均带 `exp/sig` 签名鉴权（或 `st` 媒体令牌）；前端用项目内置离线 `src/hls.min.js`（`/hls.min.js`）播放，隐藏进度条，支持切换档位、重试、全屏、停止。会话并发上限 `LIVE_HLS_MAX_SESSIONS`（默认 4），超过 60 秒无播放列表刷新即自动回收，停止播放/开始投屏时立即调 `POST /api/live/hls/stop` 释放上游连接；网页播放时若收到电视投屏信号会自动停播，避免双端抢带宽。网页播放约 2~6 秒延迟，不支持进度拖动；若画面正常但无声音（部分浏览器不支持 TS 里的 MP2 音频），切换到转码档位即可。
 - **接口**：
-  - `GET /api/live/channels?server=&refresh=`：拉 Jellyfin `/LiveTV/Channels` 并规范化（缓存 5 分钟）；仅 `jellyfin` 协议上游支持，绿联不提供直播。
-  - `POST /api/live/cast`：入参 `channelId` 或 `channelName`、`transcode`（默认 true）、`quality`、`device`/`speaker`/`room`；后端从 `/Items/{id}/PlaybackInfo` 取单播源，按设备/房间定位电视，下发 `SetAVTransportURI` + `Play`，并把记录写入 `.last_cast.json`（`live: true`）。
+  - `GET /api/live/channels?server=&refresh=`：按当前直播源返回规范化频道列表（缓存 5 分钟，响应含 `source`）。
+  - `GET /api/live/config` / `POST /api/live/config`：`action=save|test|refresh` 读写与校验直播源配置（需登录态、拒绝跨站）。
+  - `POST /api/live/cast`：入参 `channelId` 或 `channelName`、`transcode`（默认 true）、`quality`、`device`/`speaker`/`room`；后端从当前直播源取单播地址（m3u 直接取清单 URL，Jellyfin 走 `/Items/{id}/PlaybackInfo`），按设备/房间定位电视，下发 `SetAVTransportURI` + `Play`，并把记录写入 `.last_cast.json`（`live: true`）。
   - `GET /live/{channelId}/stream.ts`：直推上游单播 TS；`GET /live/{channelId}/transcode.ts?quality=`：QSV 转 H.264/AAC TS（低延迟、无字幕/无 seek）。两条流均带签名鉴权，电视直连 NAS 拉流。
-  - `POST /api/dlna/control`：`pause`/`resume`/`stop` 对直播记录生效；`seek` 返回 400 `live_no_seek`；`stop` 终止本机直播流会话、释放路由器 udpxy 连接，若上游打开了 Jellyfin live stream 则调 `POST /LiveStreams/Close`。
-- **直播语义**：不写本地进度、不做自动续集、不做 seek；换台即向同一电视重新下发新频道流。语音口令「播放 CCTV-5」「换台到湖南卫视」「看江苏卫视直播」由语音桥按强频道名特征识别为 `action=live`，调用 `/api/live/cast` 并播报确认。
+  - `POST /api/dlna/control`：`pause`/`resume`/`stop` 对直播记录生效；`seek` 返回 400 `live_no_seek`；`stop` 终止本机直播流与 HLS 会话、释放路由器 udpxy 连接，若上游打开了 Jellyfin live stream 则调 `POST /LiveStreams/Close`。
+- **直播语义**：不写本地进度、不做自动续集、不做 seek；换台即向同一电视重新下发新频道流。语音口令「播放 CCTV-5」「换台到湖南卫视」「看江苏卫视直播」由语音桥按强频道名特征识别为 `action=live`，调用 `/api/live/cast` 并播报确认，自动匹配当前激活直播源的频道池。
 
 ## 目录
 
 | 路径 | 说明 |
 |---|---|
-| `src/media_server.py` | 后端工作副本（HTTP 服务、Jellyfin/绿联上游切换、独立鉴权、QSV 转码、字幕抽取/烧录、DLNA 投屏、自动下一集、语音投屏、投屏停播、电视直播 TS 直通/转码、`/api/tracks`、本地进度） |
-| `src/index.html` | 前端工作副本（单页 Web 播放器，登录弹窗、401 拦截、公网播放链接、Web 进度同步、电视直播频道页） |
+| `src/media_server.py` | 后端工作副本（HTTP 服务、Jellyfin/绿联上游切换、独立鉴权、QSV 转码、字幕抽取/烧录、DLNA 投屏、自动下一集、语音投屏、投屏停播、m3u/Jellyfin 双源直播 TS 直通/转码与网页 HLS、`/api/tracks`、本地进度） |
+| `src/index.html` | 前端工作副本（单页 Web 播放器，登录弹窗、401 拦截、公网播放链接、Web 进度同步、直播双源配置、网页 HLS 播放与电视直播频道页） |
+| `src/hls.min.js` | 离线打包的 hls.js（v1.6.15，供网页直播播放，无外网依赖） |
 | `Dockerfile` | 容器镜像：从 `jellyfin/jellyfin:12.4` 取 QSV 版 ffmpeg，基于 `debian:trixie-slim` 运行（当前生产部署方式） |
 | `docker-compose.yml` | Compose 部署：host 网络、`/dev/dri` 透传、`/data` 配置状态卷与媒体只读挂载 |
 | `.dockerignore` | 构建上下文排除 `.env`、`snapshots/`、`TODO.md`、测试与工具等非镜像内容 |
@@ -66,13 +70,13 @@ Jellyfin 的 m3u tuner 负责频道扫描与 EPG（江苏电信 IPTV 组播源�
 | `snapshots/` | 本地冻结的线上版本快照（已忽略，不入库），仅用于本地对比/回滚参考 |
 | `TODO.md` | 待办主清单（仅本地保留，已加入 `.gitignore` 不随仓库发布） |
 
-## 版本状态（2027-01-01）
+## 版本状态（2027-01-02）
 
-| 位置 | media_server.py | index.html |
-|---|---|---|
-| 线上 NAS（Docker 容器 `home-cast-gateway`） | `acd245370150059f36538b5edb35692a`（已上线，电视直播 v1.2） | `96b3872a0916faac7e7ede879d39b522`（已上线，直播频道页） |
-| `src/` 工作副本 | `acd245370150059f36538b5edb35692a`（与线上一致） | `96b3872a0916faac7e7ede879d39b522`（与线上一致） |
-| `snapshots/` | `_live_media_server.py`（切 Jellyfin 前的线上备份）、`_media_server_current.py` | `_live_index.html`、`_index_current.html` |
+| 位置 | media_server.py | index.html | hls.min.js |
+|---|---|---|---|
+| 线上 NAS（Docker 容器 `home-cast-gateway`） | `5d1a3300d1f6426fb0666b26a38663c5`（已上线，m3u 双源 + 网页 HLS，契约 v1.2） | `fe5932f79abd9a2a9da26a474ae5f953`（已上线，直播源配置 + 网页播放器） | `69991b6ecc5d57cf73bad5b3a1296058`（hls.js 1.6.15） |
+| `src/` 工作副本 | `5d1a3300d1f6426fb0666b26a38663c5`（与线上一致） | `fe5932f79abd9a2a9da26a474ae5f953`（与线上一致） | `69991b6ecc5d57cf73bad5b3a1296058`（与线上一致） |
+| `snapshots/` | `_live_media_server.py`（切 Jellyfin 前的线上备份）、`_media_server_current.py` | `_live_index.html`、`_index_current.html` | — |
 
 ## 部署
 
@@ -88,13 +92,14 @@ Jellyfin 的 m3u tuner 负责频道扫描与 EPG（江苏电信 IPTV 组播源�
 
 ```bash
 # 1) 把构建上下文放到 NAS（示例目录 /path/to/home-cast-gateway/）
-#    需要：Dockerfile、docker-compose.yml、.dockerignore、src/media_server.py、src/index.html
+#    需要：Dockerfile、docker-compose.yml、.dockerignore、src/media_server.py、src/index.html、src/hls.min.js
 # 2) 在构建目录写 compose 变量文件 .env（不入库），把宿主机路径映射到容器：
 #    HCG_DATA_DIR=/path/to/home-cast-gateway/data   # 应用配置与状态（容器 /data）
 #    HCG_PT_DIR=/mnt/media/pt        # -> 容器 /media/pt
 #    HCG_VIDEO_DIR=/mnt/media/video  # -> 容器 /media/video
 #    HCG_MUSIC_DIR=/mnt/media/music  # -> 容器 /media/music
 #    HCG_STUDY_DIR=/mnt/media/study  # -> 容器 /media/study
+#    HCG_IPTV_DIR=/path/to/iptv      # -> 容器 /iptv（直播 m3u 清单，只读）
 # 3) 构建镜像
 cd /path/to/home-cast-gateway && docker compose build
 # 4) 在数据目录 data/.env 写好应用配置（chmod 600，示例见下；含 JELLYFIN_PATH_MAP）
@@ -106,9 +111,9 @@ curl -s http://127.0.0.1:18098/health
 docker compose exec home-cast-gateway vainfo | head -n 12   # 应显示 iHD 驱动
 ```
 
-- **升级发布**：更新构建目录里的 `src/media_server.py` / `src/index.html`，执行 `docker compose build && docker compose up -d`（配置和状态在 `/data` 卷中不受影响）；或推送后拉取 GHCR 镜像并 `docker compose up -d`。
+- **升级发布**：更新构建目录里的 `src/media_server.py` / `src/index.html` / `src/hls.min.js`，执行 `docker compose build && docker compose up -d`（配置和状态在 `/data` 卷中不受影响）；或推送后拉取 GHCR 镜像并 `docker compose up -d`。
 - **回退**：切回上一版镜像/代码后执行 `docker compose up -d --force-recreate`；数据与配置在 `/data` 卷中不受影响。若 18098 被遗留进程占用，先停掉该进程（例如历史 systemd 残留）。
-- **路径覆盖**：compose 支持 `HCG_DATA_DIR`、`HCG_PT_DIR`、`HCG_VIDEO_DIR`、`HCG_MUSIC_DIR`、`HCG_STUDY_DIR` 环境变量覆盖宿主机挂载路径（写在构建目录 `.env`），默认值见 `docker-compose.yml`；容器内挂载点固定为 `/media/{pt,video,music,study}`，与应用配置的 `JELLYFIN_PATH_MAP` 对应。
+- **路径覆盖**：compose 支持 `HCG_DATA_DIR`、`HCG_PT_DIR`、`HCG_VIDEO_DIR`、`HCG_MUSIC_DIR`、`HCG_STUDY_DIR`、`HCG_IPTV_DIR` 环境变量覆盖宿主机挂载路径（写在构建目录 `.env`），默认值见 `docker-compose.yml`；容器内挂载点固定为 `/media/{pt,video,music,study}`，与应用配置的 `JELLYFIN_PATH_MAP` 对应。
 - **字体与字幕**：镜像内置 `fonts-noto-cjk`，`fc-match :lang=zh-cn` 应为 Noto Sans CJK SC；如替换字体，重建镜像即可。
 
 **配置示例**（数据目录 `data/.env`，`chmod 600`，尖括号为占位符）：
@@ -132,6 +137,12 @@ VOICE_API_KEY=<语音桥 X-API-Key>
 UPSTREAM_PROGRESS_REPORT=0
 # 可选：STREAM_SIGN_TTL=43200
 # 可选：CAST_LINK_SIGN_TTL=7200
+# 可选：直播源默认 jellyfin；改 m3u 可直接在 Web 设置页切换
+# LIVE_SOURCE=m3u
+# LIVE_M3U_PATH=/iptv/jsitv.m3u   # 容器内路径（compose 的 HCG_IPTV_DIR 挂载点）
+# LIVE_PLAYLIST_DIRS=/iptv
+# LIVE_HLS_MODE=copy   # copy（低 CPU）或 transcode（H264/AAC）
+# LIVE_HLS_MAX_SESSIONS=4
 ```
 
 绿联回退：`UPSTREAM_MODE=ugreen` + `UGREEN_BASE` / `UGREEN_USER` / `UGREEN_PASS`。
@@ -143,6 +154,7 @@ UPSTREAM_PROGRESS_REPORT=0
 - **上游 Jellyfin**：`UPSTREAM_MODE=jellyfin`、`JELLYFIN_BASE`、`JELLYFIN_API_KEY`（或 `JELLYFIN_PASSWORD` + `JELLYFIN_USERNAME` 账号密码登录）、`JELLYFIN_USER_ID`、`JELLYFIN_USERNAME`、`JELLYFIN_PATH_MAP`（媒体路径映射，见下）
 - **上游绿联回退**：`UPSTREAM_MODE=ugreen`、`UGREEN_BASE`、`UGREEN_USER`、`UGREEN_PASS`
 - **进度**：`UPSTREAM_PROGRESS_REPORT`（默认 `0`，只记本地 `.play_progress.json`；设为 `1` 才回写上游，一般不要开）
+- **直播源与网页 HLS**：`LIVE_SOURCE`（`jellyfin` / `m3u`，默认 `jellyfin`；实际以状态目录 `.live_config.json` 为准）、`LIVE_M3U_PATH` / `LIVE_M3U_URL` / `LIVE_M3U_USE_URL`、`LIVE_PLAYLIST_DIRS`（本地 m3u 白名单目录，逗号分隔）、`LIVE_HLS_MODE`（`copy` / `transcode`）、`LIVE_HLS_QUALITY`、`LIVE_HLS_MAX_SESSIONS`（默认 4）
 - **通用**：`HOST`、`PORT`、`FFMPEG`、`FFPROBE`、可选 `DLNA_STREAM_HOST`、`UGREEN_HTTPS_HOSTS`；容器部署通过环境变量 `ENV_FILE`（默认 `/data/.env`）与 `STATE_DIR`（默认 `/data`）定位配置和状态目录
 
 Jellyfin 容器内媒体路径到运行环境可读路径的映射由部署侧 `.env` 的 `JELLYFIN_PATH_MAP` 配置（用 `,` 分隔多组 `容器路径=>宿主机/容器可读路径`），供 ffmpeg 直读与字幕抽取；容器部署下与 `docker-compose.yml` 的 `/media/*` 挂载点对应，例如 `JELLYFIN_PATH_MAP=/pt/=>/media/pt/,/video/=>/media/video/,/music/=>/media/music/,/study/=>/media/study/`。`tools/nas.mjs` 通过 `NAS_ENV_FILE` 环境变量读取部署侧 NAS SSH 凭据（默认 `./deploy/nas.env`），仓库内不含任何地址、密码或密钥。
@@ -190,7 +202,8 @@ Jellyfin 容器内媒体路径到运行环境可读路径的映射由部署侧 `
 - 签名与鉴权专项：`python3 tests/test_stream_sign.py`（自动在临时目录生成假 `.env`，纯离线验证 HMAC 覆盖路径/查询参数/过期时间、`CAST_LINK_SIGN_TTL`、401 门禁、登录 Cookie；设 `UGW_SIGN_HTTP=1` 可加跑本地 HTTP 端到端用例）。
 - 页面配置上游：`python3 tests/test_upstream_config.py`（离线假上游验证 `.env` 原子更新/备份、Jellyfin API Key 与账号密码、绿联账号密码校验、`/api/upstream` GET 不泄露密钥、错误凭据不落盘）。
 - 多服务器按编码：`python3 tests/test_multi_upstream.py`（离线假上游验证 `UPSTREAM_SERVERS` 多服务器解析与旧单服务器兼容、协议名唯一性规则、`X-Upstream-Code` 与 `?server=` 路由、`/api/upstream` 增删改默认与密钥不回显）。
-- 电视直播：`python3 tests/test_live_tv.py`（离线假上游 + 假渲染器验证频道规范化与分组、PlaybackInfo 单播源提取、TS 直推、QSV 转码命令、直播投屏与按房间记录、seek 拒绝、stop 释放会话、不写本地进度）。
+- 电视直播（Jellyfin 链路）：`python3 tests/test_live_tv.py`（离线假上游 + 假渲染器验证频道规范化与分组、PlaybackInfo 单播源提取、TS 直推、QSV 转码命令、直播投屏与按房间记录、seek 拒绝、stop 释放会话、不写本地进度）。
+- 双源直播与网页 HLS：`python3 tests/test_live_m3u_hls.py`（离线验证 m3u 解析/去重/分组/白名单校验、`/api/live/config` save/test/refresh、双源切换与频道名投屏、HLS 播放列表与分片签名鉴权、停止释放会话、copy/transcode 命令）；`node tests/test_live_frontend.mjs`（离线校验双源配置表单、网页播放器元素与函数、hls.js 引用及脚本语法）。
 
 ## 与语音桥的衔接契约
 
@@ -199,7 +212,7 @@ Jellyfin 容器内媒体路径到运行环境可读路径的映射由部署侧 `
 ## 隐私与配置约定
 
 - **仓库只放代码、测试与文档**：不含真实内网地址、DDNS 域名、媒体库账号/口令、API Key、Token、设备 ID 或私有配置文件；示例统一用 `<NAS_IP>`、`<媒体库账号>`、`<媒体库口令>`、`<用户A>` 等占位符，测试夹具使用回环地址 `127.0.0.1` 与 RFC 5737 文档保留地址 `192.0.2.x`。
-- **配置只在部署侧**：媒体服务的账号/口令/密钥存于 NAS `/path/to/home-cast-gateway/data/.env`（`chmod 600`），语音桥站点配置存于 HA 配置根 `xiaomi_voice_bridge_site.json`。这些路径及 `snapshots/`、`.voice_bindings.json`、`.play_progress.json`、`*.bak*` 均已加入 `.gitignore`，不入库、不推送。
+- **配置只在部署侧**：媒体服务的账号/口令/密钥存于 NAS `/path/to/home-cast-gateway/data/.env`（`chmod 600`），语音桥站点配置存于 HA 配置根 `xiaomi_voice_bridge_site.json`。这些路径及 `snapshots/`、`.voice_bindings.json`、`.play_progress.json`、`.live_config.json`、`.livehls/`、`*.bak*` 均已加入 `.gitignore`，不入库、不推送。
 - **后端无默认凭据**：`UGREEN_USER`、`UGREEN_PASS`、`UGREEN_HTTPS_HOSTS` 默认均为空，缺少配置时明确失败，不回退到任何真实账号或域名；`DLNA_STREAM_HOST` 未设时按默认路由自动探测本机 LAN IP，不硬编码站点网段。
 - **同步与推送边界**：从线上回写只同步代码与服务声明，不反向同步线上配置、快照或运行产物；提交与推送前先自检内网 IP、域名、账号、口令、Key，确认无真实部署信息。
 

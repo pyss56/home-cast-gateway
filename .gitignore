@@ -9,6 +9,8 @@ __pycache__/
 .voice_bindings.json
 .play_progress.json
 .last_cast.json
+.live_config.json
+.livehls/
 access.log
 server.log
 .subcache/

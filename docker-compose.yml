@@ -4,7 +4,8 @@
 #   HCG_VIDEO_DIR=/mnt/media/video
 #   HCG_MUSIC_DIR=/mnt/media/music
 #   HCG_STUDY_DIR=/mnt/media/study
-# 容器内挂载点为 /data 与 /media/{pt,video,music,study}，需与应用 .env 的 JELLYFIN_PATH_MAP 对应，
+#   HCG_IPTV_DIR=/volume1/docker/network/www/default/iptv   # 直播 m3u 清单（只读）
+# 容器内挂载点为 /data、/iptv 与 /media/{pt,video,music,study}，需与应用 .env 的 JELLYFIN_PATH_MAP 对应，
 # 如 JELLYFIN_PATH_MAP=/pt/=>/media/pt/,/video/=>/media/video/,/music/=>/media/music/,/study/=>/media/study/
 services:
   home-cast-gateway:
@@ -23,6 +24,7 @@ services:
       - ${HCG_VIDEO_DIR:-/mnt/media/video}:/media/video:ro
       - ${HCG_MUSIC_DIR:-/mnt/media/music}:/media/music:ro
       - ${HCG_STUDY_DIR:-/mnt/media/study}:/media/study:ro
+      - ${HCG_IPTV_DIR:-/volume1/docker/network/www/default/iptv}:/iptv:ro
     environment:
       ENV_FILE: /data/.env
       STATE_DIR: /data

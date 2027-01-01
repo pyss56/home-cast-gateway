@@ -22,7 +22,7 @@
 
 账号密码只留在 NAS 的 .env 中，不下发到浏览器；直链亦不再携带 api_key。
 """
-import http.server, socketserver, subprocess, re, sys, time, os, json, ssl
+import http.server, socketserver, subprocess, re, sys, time, os, json, ssl, shutil
 import urllib.request, urllib.parse, urllib.error
 import socket, xml.etree.ElementTree as ET, threading
 import hashlib, hmac, base64, difflib, copy
@@ -241,7 +241,7 @@ for _h in ENV.get('PUBLIC_HOSTS', '').split(','):
     if _h.strip():
         PUBLIC_HOSTS.add(_h.strip().lower())
 # 需要「登录/签名/媒体令牌」才能访问的流入口（电视与外部播放器没有 Cookie，走签名）
-STREAM_SIGN_PATHS = re.compile(r'^/(?:dlna/|[Vv]ideos/|api/season/)')
+STREAM_SIGN_PATHS = re.compile(r'^/(?:dlna/|[Vv]ideos/|api/season/|live/)')
 _STREAM_QUERY_DROP = ('exp', 'sig', 'st')
 
 
@@ -2699,6 +2699,367 @@ LIVE_SOURCE_CACHE = {}
 LIVE_SESSIONS = {}
 LIVE_LOCK = threading.Lock()
 
+# 直播源配置（.live_config.json，仅存 NAS 数据卷，不入库）：
+#   source=jellyfin 走 Jellyfin LiveTV/Channels；source=m3u 直接读 jsitv.m3u（本地文件或 HTTP URL）
+LIVE_CONFIG_FILE = os.path.join(STATE_DIR, '.live_config.json')
+# 容器部署通过 docker-compose 把 NAS iptv 目录只读挂载到 /iptv；直跑 NAS 进程时兼容原宿主机路径。
+LIVE_CONFIG_DEFAULT_PATH = ('/iptv/jsitv.m3u' if os.path.isfile('/iptv/jsitv.m3u')
+                            else '/volume1/docker/network/www/default/iptv/jsitv.m3u')
+LIVE_CONFIG_DEFAULTS = {
+    'source': ENV.get('LIVE_SOURCE', 'jellyfin').strip().lower(),
+    'm3uPath': ENV.get('LIVE_M3U_PATH', LIVE_CONFIG_DEFAULT_PATH).strip(),
+    'm3uUrl': ENV.get('LIVE_M3U_URL', '').strip(),
+    'm3uUseUrl': ENV.get('LIVE_M3U_USE_URL', '').strip().lower() in ('1', 'true', 'yes'),
+    'hlsMode': ENV.get('LIVE_HLS_MODE', 'copy').strip().lower(),
+    'hlsQuality': ENV.get('LIVE_HLS_QUALITY', 'high').strip().lower(),
+    'hlsMaxSessions': max(1, min(12, int(ENV.get('LIVE_HLS_MAX_SESSIONS', '4') or 4))),
+}
+LIVE_CONFIG_CACHE = {'mtime': -1.0, 'cfg': dict(LIVE_CONFIG_DEFAULTS)}
+LIVE_M3U_CACHE = {'ts': 0.0, 'key': '', 'channels': []}
+# 网页直播 HLS：每路播放一个常驻 ffmpeg 输出 TS 分片，播放列表与分片均走签名鉴权
+LIVE_HLS_DIR = os.path.join(STATE_DIR, '.livehls')
+LIVE_HLS_MAX_SESSIONS = int(LIVE_CONFIG_DEFAULTS['hlsMaxSessions'] or 4)
+LIVE_HLS_SESSION_TTL = 60.0     # 无刷新超过该秒数即回收（正常 hls.js 每 2~4s 拉一次 m3u8）
+LIVE_HLS_SESSIONS = {}
+LIVE_HLS_LOCK = threading.RLock()
+
+
+def live_playlist_dirs():
+    """允许 Web 配置读取的本地 m3u 目录白名单，防止任意文件读取。"""
+    dirs = []
+    for raw in ENV.get('LIVE_PLAYLIST_DIRS', '').split(','):
+        if raw.strip():
+            dirs.append(os.path.realpath(raw.strip()))
+    for d in ('/iptv',
+              '/volume1/docker/network/www/default/iptv',
+              '/volume1/docker/nginx/html/default/iptv',
+              os.path.join(STATE_DIR, 'iptv'), STATE_DIR):
+        dirs.append(os.path.realpath(d))
+    out = []
+    for d in dirs:
+        if d not in out:
+            out.append(d)
+    return out
+
+
+def validate_live_playlist_path(raw):
+    """校验本地 m3u 路径：扩展名 + 白名单目录 + 真实存在。"""
+    p = str(raw or '').strip()
+    if not p or '\x00' in p or any(c in p for c in '\r\n'):
+        return False, '', '请填写有效的 m3u 文件路径'
+    if os.path.splitext(p)[1].lower() not in ('.m3u', '.m3u8'):
+        return False, '', '仅支持 .m3u / .m3u8  playlist 文件'
+    real = os.path.realpath(p)
+    for d in live_playlist_dirs():
+        try:
+            if os.path.commonpath([real, d]) == d:
+                break
+        except ValueError:
+            continue
+    else:
+        return False, '', '路径不在允许目录内：%s' % ', '.join(live_playlist_dirs())
+    if not os.path.isfile(real):
+        return False, '', 'm3u 文件不存在：%s' % p
+    return True, real, ''
+
+
+def validate_live_playlist_url(raw):
+    """校验远程 m3u URL：仅 http/https，禁止凭据与云元数据地址。"""
+    u = str(raw or '').strip()
+    try:
+        p = urllib.parse.urlparse(u)
+    except Exception:
+        return False, '', 'URL 格式无效'
+    if p.scheme.lower() not in ('http', 'https') or not p.hostname:
+        return False, '', '仅支持 http/https 的 m3u 地址'
+    if p.username or p.password:
+        return False, '', 'URL 中不允许携带账号密码'
+    if p.hostname in ('169.254.169.254', 'metadata.google.internal'):
+        return False, '', '不允许访问元数据地址'
+    return True, u, ''
+
+
+def load_live_config():
+    """读取直播源配置（按 mtime 缓存，Web 保存后立即生效，无需重启）。"""
+    try:
+        mtime = os.path.getmtime(LIVE_CONFIG_FILE)
+    except OSError:
+        with LIVE_LOCK:
+            return dict(LIVE_CONFIG_CACHE['cfg'])
+    with LIVE_LOCK:
+        if LIVE_CONFIG_CACHE['mtime'] == mtime:
+            return dict(LIVE_CONFIG_CACHE['cfg'])
+    try:
+        with open(LIVE_CONFIG_FILE, encoding='utf-8') as f:
+            raw = json.load(f)
+    except Exception:
+        raw = {}
+    cfg = dict(LIVE_CONFIG_DEFAULTS)
+    if isinstance(raw, dict):
+        for k in ('source', 'm3uPath', 'm3uUrl'):
+            if k in raw:
+                cfg[k] = str(raw.get(k) or '').strip()
+        if 'm3uUseUrl' in raw:
+            cfg['m3uUseUrl'] = bool(raw.get('m3uUseUrl'))
+        if 'hlsMode' in raw:
+            cfg['hlsMode'] = str(raw.get('hlsMode') or 'copy').strip().lower()
+        if 'hlsQuality' in raw:
+            cfg['hlsQuality'] = str(raw.get('hlsQuality') or 'high').strip().lower()
+    if cfg['source'] not in ('jellyfin', 'm3u'):
+        cfg['source'] = 'jellyfin'
+    if cfg['hlsMode'] not in ('copy', 'transcode'):
+        cfg['hlsMode'] = 'copy'
+    if cfg['hlsQuality'] not in ('high', 'mid', 'low'):
+        cfg['hlsQuality'] = 'high'
+    with LIVE_LOCK:
+        LIVE_CONFIG_CACHE.update({'mtime': mtime, 'cfg': dict(cfg)})
+    return cfg
+
+
+def save_live_config(cfg):
+    with LIVE_LOCK:
+        _atomic_write_json(LIVE_CONFIG_FILE, cfg)
+        LIVE_CONFIG_CACHE.update({'mtime': os.path.getmtime(LIVE_CONFIG_FILE),
+                                  'cfg': dict(cfg)})
+        LIVE_CHANNEL_CACHE.update({'ts': 0.0, 'server': '', 'channels': []})
+        LIVE_M3U_CACHE.update({'ts': 0.0, 'key': '', 'channels': []})
+        LIVE_SOURCE_CACHE.clear()
+
+
+def public_live_config():
+    cfg = load_live_config()
+    return {
+        'source': cfg['source'],
+        'm3uPath': cfg['m3uPath'],
+        'm3uUrl': cfg['m3uUrl'],
+        'm3uUseUrl': cfg['m3uUseUrl'],
+        'hlsMode': cfg['hlsMode'],
+        'hlsQuality': cfg['hlsQuality'],
+        'hlsMaxSessions': LIVE_HLS_MAX_SESSIONS,
+        'defaultPath': LIVE_CONFIG_DEFAULT_PATH,
+        'allowedDirs': live_playlist_dirs(),
+    }
+
+
+def parse_m3u(text, base_url=''):
+    """解析 m3u/m3u8 频道清单，返回规范化频道对象（ID 命名空间 m3u- 隔离 Jellyfin）。"""
+    out = []
+    seen = set()
+    pending = None
+    last_group = ''
+    for raw in (text or '').splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith('#EXTINF:'):
+            rest = line[len('#EXTINF:'):]
+            attrs, name = rest.rsplit(',', 1) if ',' in rest else (rest, '')
+            name = name.strip()
+            kv = dict(re.findall(r'([A-Za-z0-9_-]+)="([^"]*)"', attrs))
+            name = name or str(kv.get('tvg-name') or kv.get('tvg-id') or '').strip()
+            pending = {'name': name, 'group': str(kv.get('group-title') or last_group or '').strip(),
+                       'logo': str(kv.get('tvg-logo') or '').strip(),
+                       'number': str(kv.get('tvg-id') or '').strip()}
+        elif line.startswith('#EXTGRP:'):
+            last_group = line[len('#EXTGRP:'):].strip()
+            if pending:
+                pending['group'] = pending['group'] or last_group
+        elif line.startswith('#'):
+            continue
+        else:
+            if pending and re.match(r'^https?://', line, re.I):
+                name = pending['name']
+                if name and name not in seen:
+                    seen.add(name)
+                    logo = pending['logo']
+                    if logo and base_url and not re.match(r'^https?://', logo, re.I):
+                        logo = urllib.parse.urljoin(base_url, logo)
+                    cid = 'm3u-' + hashlib.sha256((name + '|' + line).encode('utf-8')).hexdigest()[:12]
+                    out.append({
+                        'id': cid, 'name': name, 'number': pending['number'],
+                        'group': pending['group'] or _live_group(name),
+                        'server': 'm3u', 'logo': logo, 'url': line,
+                        'type': 'TvChannel', 'live': True,
+                    })
+            pending = None
+    return out
+
+
+def read_m3u_source(refresh=False):
+    """按当前配置读取 m3u 清单：本地文件或 HTTP URL，缓存 5 分钟。"""
+    cfg = load_live_config()
+    use_url = bool(cfg['m3uUseUrl'])
+    key = ('url', cfg['m3uUrl']) if use_url else ('file', cfg['m3uPath'])
+    now = time.time()
+    if not refresh:
+        with LIVE_LOCK:
+            c = LIVE_M3U_CACHE
+            if c['channels'] and c['key'] == key and now - float(c['ts'] or 0) < LIVE_CHANNEL_TTL:
+                return list(c['channels']), key
+    if use_url:
+        ok, url, err = validate_live_playlist_url(cfg['m3uUrl'])
+        if not ok:
+            raise VoiceCastError(400, err, 'bad_live_playlist')
+        req = urllib.request.Request(url, headers={'User-Agent': 'home-cast-gateway'})
+        with urllib.request.urlopen(req, context=SSL_CTX, timeout=15) as r:
+            text = r.read(4 * 1024 * 1024).decode('utf-8-sig', 'replace')
+        base_url = url
+    else:
+        ok, path, err = validate_live_playlist_path(cfg['m3uPath'])
+        if not ok:
+            raise VoiceCastError(400, err, 'bad_live_playlist')
+        with open(path, encoding='utf-8-sig', errors='replace') as f:
+            text = f.read(4 * 1024 * 1024)
+        base_url = ''
+    channels = parse_m3u(text, base_url)
+    channels.sort(key=lambda x: (x['group'], x['name']))
+    with LIVE_LOCK:
+        LIVE_M3U_CACHE.update({'ts': now, 'key': key, 'channels': channels})
+    return list(channels), key
+
+
+def live_m3u_by_id(channel_id):
+    """按 ID 在当前 m3u 频道池里查找频道（刷新缓存以兼容清单更新）。"""
+    try:
+        channels, _ = read_m3u_source()
+    except Exception:
+        channels = []
+    return next((c for c in channels if c['id'] == channel_id), None)
+
+
+def build_live_hls_ffmpeg_cmd(url, mode, quality, playlist_path, seg_tmpl):
+    """直播实时流 → HLS（TS 分片）：copy 零转码或 QSV H264/AAC 转码（纯函数便于单测）。"""
+    mode = 'transcode' if str(mode or 'copy').lower() in ('transcode', 'h264', 'aac') else 'copy'
+    q = str(quality or 'high').lower()
+    hw = [] if mode == 'copy' else ['-hwaccel', 'qsv', '-hwaccel_output_format', 'qsv']
+    cmd = [FFMPEG, '-hide_banner', '-loglevel', 'error'] + hw + [
+        '-fflags', 'nobuffer', '-rw_timeout', '15000000', '-i', str(url),
+        '-map', '0:v:0', '-map', '0:a:0?',
+    ]
+    if mode == 'copy':
+        cmd += ['-c', 'copy']
+    else:
+        scale = {'high': 'scale_qsv=format=nv12',
+                 'mid': 'scale_qsv=w=1280:h=720:format=nv12',
+                 'low': 'scale_qsv=w=854:h=480:format=nv12'}.get(q, 'scale_qsv=format=nv12')
+        gq = {'high': '23', 'mid': '25', 'low': '27'}.get(q, '23')
+        cmd += ['-vf', scale, '-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', gq,
+                '-c:a', 'aac', '-b:a', '128k', '-ac', '2']
+    cmd += ['-f', 'hls', '-hls_time', '2', '-hls_list_size', '6',
+            '-hls_flags', 'delete_segments+append_list+program_date_time',
+            '-hls_segment_filename', seg_tmpl, playlist_path]
+    return cmd
+
+
+def stop_live_hls_session(sid):
+    """停止单路 HLS 会话并清理分片目录，释放上游拉流连接。"""
+    with LIVE_HLS_LOCK:
+        sess = LIVE_HLS_SESSIONS.pop(str(sid or ''), None)
+    if not sess:
+        return False
+    proc = sess.get('proc')
+    if proc is not None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    try:
+        shutil.rmtree(sess['dir'], ignore_errors=True)
+    except Exception:
+        pass
+    return True
+
+
+def start_live_hls_session(channel_id, sid, mode, quality, url, cli=''):
+    """启动/复用一路网页直播 HLS 会话；等待首个分片写出后返回。"""
+    sid = str(sid or '')
+    if not re.match(r'^[A-Za-z0-9_-]{4,64}$', sid):
+        raise VoiceCastError(400, '无效的播放会话 ID', 'bad_request')
+    mode = 'transcode' if str(mode or 'copy').lower() in ('transcode', 'h264', 'aac') else 'copy'
+    quality = str(quality or 'high').lower()
+    if quality not in ('high', 'mid', 'low'):
+        quality = 'high'
+    now = time.time()
+    with LIVE_HLS_LOCK:
+        hit = LIVE_HLS_SESSIONS.get(sid)
+        if (hit and hit['channelId'] == channel_id and hit['mode'] == mode
+                and hit['quality'] == quality and hit['url'] == url):
+            hit['last'] = now
+            return hit
+        if hit:
+            stop_live_hls_session(sid)
+        alive = [s for s in LIVE_HLS_SESSIONS.values()
+                 if s.get('proc') is None or s['proc'].poll() is None]
+        if len(alive) >= LIVE_HLS_MAX_SESSIONS:
+            raise VoiceCastError(429, '网页直播并发已达上限（%d 路），请关闭其他播放页面' % LIVE_HLS_MAX_SESSIONS,
+                                 'hls_busy')
+        sdir = os.path.join(LIVE_HLS_DIR, sid)
+        try:
+            os.makedirs(sdir, exist_ok=True)
+            # 清理旧分片，避免复用 sid 时混入上一次的片段
+            for fn in os.listdir(sdir):
+                try:
+                    os.remove(os.path.join(sdir, fn))
+                except OSError:
+                    pass
+            pl = os.path.join(sdir, 'index.m3u8')
+            seg = os.path.join(sdir, 'seg%d.ts')
+            cmd = build_live_hls_ffmpeg_cmd(url, mode, quality, pl, seg)
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        except Exception as e:
+            raise VoiceCastError(500, '启动直播失败: %s' % e, 'hls_failed')
+
+        def _drain():
+            try:
+                for _ in proc.stderr:
+                    pass
+            except Exception:
+                pass
+
+        threading.Thread(target=_drain, daemon=True).start()
+        sess = {'sid': sid, 'channelId': channel_id, 'mode': mode, 'quality': quality,
+                'url': url, 'cli': cli, 'dir': sdir, 'playlist': pl,
+                'proc': proc, 'ts': now, 'last': now}
+        LIVE_HLS_SESSIONS[sid] = sess
+    deadline = time.time() + 12.0
+    while time.time() < deadline:
+        with LIVE_HLS_LOCK:
+            if LIVE_HLS_SESSIONS.get(sid) is not sess:
+                raise VoiceCastError(500, '直播会话已结束', 'hls_failed')
+            sess['last'] = time.time()
+        try:
+            with open(sess['playlist'], encoding='utf-8', errors='replace') as f:
+                txt = f.read()
+            if any(l.strip().endswith('.ts') for l in txt.splitlines()
+                   if l.strip() and not l.startswith('#')):
+                return sess
+        except OSError:
+            pass
+        if proc.poll() is not None:
+            stop_live_hls_session(sid)
+            raise VoiceCastError(502, '直播拉流失败，请检查频道源或切换转码档位', 'hls_failed')
+        time.sleep(0.25)
+    stop_live_hls_session(sid)
+    raise VoiceCastError(504, '直播首帧超时', 'hls_timeout')
+
+
+def _live_hls_reaper():
+    while True:
+        time.sleep(15.0)
+        now = time.time()
+        with LIVE_HLS_LOCK:
+            stale = [k for k, s in LIVE_HLS_SESSIONS.items()
+                     if now - float(s.get('last') or 0) > LIVE_HLS_SESSION_TTL]
+        for sid in stale:
+            stop_live_hls_session(sid)
+
+
+threading.Thread(target=_live_hls_reaper, daemon=True).start()
+
 
 def _live_group(name):
     """按频道名推断分组，供前端分组展示（Jellyfin TvChannel 无 group-title 字段）。"""
@@ -2721,6 +3082,20 @@ def _live_group(name):
 
 
 def live_channels(server=None, refresh=False):
+    """按当前直播源返回规范化频道列表：m3u 清单或 Jellyfin LiveTV（缓存 5 分钟）。"""
+    cfg = load_live_config()
+    if cfg['source'] == 'm3u':
+        try:
+            channels, _key = read_m3u_source(refresh=refresh)
+            return channels
+        except Exception as e:
+            sys.stderr.write('m3u channels fetch failed: %s\n' % e)
+            with LIVE_LOCK:
+                return list(LIVE_M3U_CACHE['channels'])
+    return _jellyfin_live_channels(server, refresh=refresh)
+
+
+def _jellyfin_live_channels(server=None, refresh=False):
     """从 Jellyfin 上游拉 LiveTV/Channels，返回规范化频道列表（缓存 5 分钟）。"""
     up = resolve_upstream(server)
     if not up.is_jellyfin:
@@ -2766,10 +3141,27 @@ def live_channels(server=None, refresh=False):
 
 
 def live_channel_source(channel_id, server=None, refresh=False):
-    """取频道实际单播源（PlaybackInfo.MediaSources[0].Path）与 mediaSourceId。"""
+    """取频道实际单播源：m3u 清单直取 URL，Jellyfin 走 PlaybackInfo。"""
     cid = str(channel_id or '').strip()
     if not re.match(r'^[A-Za-z0-9_-]+$', cid):
         raise VoiceCastError(400, '频道 ID 无效', 'bad_request')
+    cfg = load_live_config()
+    if cfg['source'] == 'm3u' or cid.startswith('m3u-'):
+        if refresh:
+            channels, _ = read_m3u_source(refresh=True)
+            hit = next((c for c in channels if c['id'] == cid), None)
+        else:
+            hit = live_m3u_by_id(cid)
+        if not hit:
+            raise VoiceCastError(404, '频道不在当前 m3u 清单中', 'channel_not_found')
+        return {'channelId': cid, 'mediaSourceId': '', 'path': hit.get('url') or '',
+                'playSessionId': '', 'requiresClosing': False, 'server': 'm3u'}
+    return _jellyfin_channel_source(cid, server=server, refresh=refresh)
+
+
+def _jellyfin_channel_source(channel_id, server=None, refresh=False):
+    """取频道实际单播源（PlaybackInfo.MediaSources[0].Path）与 mediaSourceId。"""
+    cid = str(channel_id or '').strip()
     up = resolve_upstream(server)
     if not up.is_jellyfin:
         raise VoiceCastError(400, '当前上游不支持直播', 'live_unsupported')
@@ -2834,6 +3226,10 @@ def live_stop_channel(channel_id):
                     except Exception:
                         pass
                 stopped += 1
+    with LIVE_HLS_LOCK:
+        for sid, sess in list(LIVE_HLS_SESSIONS.items()):
+            if sess.get('channelId') == cid:
+                stop_live_hls_session(sid)
     return stopped
 
 
@@ -3974,8 +4370,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 out['mediaToken'] = make_session_token(STREAM_SIGN_TTL)
             self._json(out)
             return
-        if path not in ('/', '/index.html') and not self._auth_ok(path, query):
+        if path not in ('/', '/index.html', '/hls.min.js') and not self._auth_ok(path, query):
             self._unauthorized(path, query)
+            return
+        if path == '/hls.min.js':
+            self._serve_static(os.path.join(BASE_DIR, 'hls.min.js'), 'application/javascript; charset=utf-8')
             return
         if path == '/api/config':
             self._json({'ok': True, 'serverName': SERVER_NAME, 'userId': USER_ID,
@@ -4012,8 +4411,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         'publicBase': PUBLIC_STREAM_BASE,
                         'lanBase': DLNA_STREAM_BASE})
             return
+        if path == '/api/live/config':
+            self._json({'ok': True, 'config': public_live_config()})
+            return
         if path == '/api/live/channels':
             self._live_channels_get(urllib.parse.parse_qs(query))
+            return
+        m = re.match(r'^/live/([A-Za-z0-9_-]+)/index\.m3u8/?$', path)
+        if m:
+            self._live_hls_playlist(m.group(1), urllib.parse.parse_qs(query), query)
+            return
+        m = re.match(r'^/live/([A-Za-z0-9_-]+)/segment/([A-Za-z0-9_-]+)/(seg\d+\.ts)$', path)
+        if m:
+            self._live_hls_segment(m.group(2), m.group(3))
             return
         m = re.match(r'^/live/([A-Za-z0-9_-]+)/stream\.ts/?$', path)
         if m:
@@ -4078,7 +4488,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         path, query = self._path_query()
-        if path not in ('/health', '/api/auth', '/', '/index.html') and not self._auth_ok(path, query):
+        if path not in ('/health', '/api/auth', '/', '/index.html', '/hls.min.js') and not self._auth_ok(path, query):
             self.send_response(401)
             self.send_header('Content-Length', '0')
             self._cors()
@@ -4141,7 +4551,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._play_progress_post(data)
             return
         if path in ('/api/dlna/play', '/api/voice/cast', '/api/dlna/control',
-                    '/api/voice/bindings', '/api/live/cast'):
+                    '/api/voice/bindings', '/api/live/cast', '/api/live/config',
+                    '/api/live/hls/stop'):
             try:
                 req = json.loads(data.decode('utf-8')) if data else {}
             except Exception:
@@ -4150,6 +4561,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._voice_cast(req)
             elif path == '/api/live/cast':
                 self._live_cast(req)
+            elif path == '/api/live/config':
+                self._save_live_config(req)
+                return
+            elif path == '/api/live/hls/stop':
+                sid = str(req.get('sid') or '')
+                cid = str(req.get('channelId') or '')
+                if cid:
+                    live_stop_channel(cid)
+                elif sid:
+                    stop_live_hls_session(sid)
+                self._json({'ok': True, 'stopped': bool(sid or cid)})
+                return
             elif path == '/api/dlna/control':
                 self._dlna_control(req)
             elif path == '/api/voice/bindings':
@@ -4319,13 +4742,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     'upstreamReport': UPSTREAM_PROGRESS_REPORT})
 
     def _serve_index(self):
+        self._serve_static(INDEX, 'text/html; charset=utf-8')
+
+    def _serve_static(self, path, content_type):
         try:
-            with open(INDEX, 'rb') as f:
+            with open(path, 'rb') as f:
                 body = f.read()
         except Exception as e:
-            body = ('<!doctype html><meta charset="utf-8"><h3>index.html 缺失: %s</h3>' % e).encode()
+            body = ('<!doctype html><meta charset="utf-8"><h3>静态资源缺失: %s</h3>' % e).encode()
         self.send_response(200)
-        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-cache')
         self._cors()
@@ -5119,8 +5545,81 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json({'ok': False, 'error': '电视控制失败: %s' % e, 'code': 'control_failed'}, 502)
             access_log(self.client_address[0], 'POST', '/api/dlna/control', 502, str(e)[:120])
 
+    def _save_live_config(self, req):
+        """Web 配置直播源：save / test / refresh；路径白名单与 URL 校验均由后端强制。"""
+        if (self.headers.get('Sec-Fetch-Site') or '').strip().lower() == 'cross-site':
+            self._json({'ok': False, 'error': '仅允许同源页面修改直播源配置'}, 403)
+            return
+        if auth_enabled() and not self._cookie_auth():
+            self._json({'ok': False, 'error': '请先登录后再修改直播源配置'}, 403)
+            return
+        action = str((req or {}).get('action') or 'save').strip().lower()
+        cfg = load_live_config()
+        source = str(req.get('source') or cfg['source']).strip().lower()
+        m3u_path = str(req.get('m3uPath') if req.get('m3uPath') is not None else cfg['m3uPath']).strip()
+        m3u_url = str(req.get('m3uUrl') if req.get('m3uUrl') is not None else cfg['m3uUrl']).strip()
+        m3u_use_url = bool(req.get('m3uUseUrl', cfg['m3uUseUrl']))
+        hls_mode = str(req.get('hlsMode') or cfg['hlsMode']).strip().lower()
+        hls_quality = str(req.get('hlsQuality') or cfg['hlsQuality']).strip().lower()
+        try:
+            if source not in ('jellyfin', 'm3u'):
+                raise ValueError('直播源类型无效')
+            if hls_mode not in ('copy', 'transcode'):
+                raise ValueError('网页播放模式无效')
+            if hls_quality not in ('high', 'mid', 'low'):
+                raise ValueError('网页转码档位无效')
+            new_cfg = {'source': source, 'm3uPath': m3u_path, 'm3uUrl': m3u_url,
+                       'm3uUseUrl': m3u_use_url, 'hlsMode': hls_mode, 'hlsQuality': hls_quality,
+                       'hlsMaxSessions': LIVE_HLS_MAX_SESSIONS}
+            if source == 'm3u' or action == 'test':
+                if m3u_use_url:
+                    ok, _u, err = validate_live_playlist_url(m3u_url)
+                else:
+                    ok, _p, err = validate_live_playlist_path(m3u_path)
+                if not ok:
+                    raise ValueError(err)
+            if action == 'test':
+                check_cfg = dict(new_cfg)
+                check_cfg['source'] = 'm3u'
+                old = load_live_config()
+                try:
+                    save_live_config(check_cfg)
+                    channels, _key = read_m3u_source(refresh=True)
+                finally:
+                    save_live_config(old)
+                if not channels:
+                    raise ValueError('清单解析成功但没有可用频道，请检查 m3u 内容')
+                self._json({'ok': True, 'count': len(channels),
+                            'sample': [c['name'] for c in channels[:5]]})
+                access_log(self._cli_ip(), 'POST', '/api/live/config', 200, 'action=test count=%d' % len(channels))
+                return
+            if action == 'refresh':
+                if source == 'm3u':
+                    save_live_config(new_cfg)
+                    channels, _key = read_m3u_source(refresh=True)
+                else:
+                    save_live_config(new_cfg)
+                    channels = live_channels(refresh=True)
+                self._json({'ok': True, 'refreshed': True, 'count': len(channels),
+                            'config': public_live_config()})
+                access_log(self._cli_ip(), 'POST', '/api/live/config', 200, 'action=refresh count=%d' % len(channels))
+                return
+            if action != 'save':
+                raise ValueError('不支持的操作：%s' % action)
+            save_live_config(new_cfg)
+            self._json({'ok': True, 'saved': True, 'config': public_live_config()})
+            access_log(self._cli_ip(), 'POST', '/api/live/config', 200,
+                       'action=save source=%s useUrl=%s' % (source, m3u_use_url))
+        except ValueError as e:
+            self._json({'ok': False, 'error': str(e)}, 400)
+        except VoiceCastError as e:
+            self._json({'ok': False, 'error': str(e), 'code': e.code}, e.status)
+        except Exception as e:
+            sys.stderr.write('save live config failed: %s\n' % e)
+            self._json({'ok': False, 'error': '保存失败：%s' % str(e)[:160]}, 500)
+
     def _live_channels_get(self, q):
-        """返回 Jellyfin Live TV 频道列表（可按 server / refresh 指定）。"""
+        """返回当前直播源频道列表（可按 server / refresh 指定）。"""
         server = (q.get('server') or [''])[0] or (self.headers.get('X-Upstream-Code') or '').strip()
         refresh = str((q.get('refresh') or [''])[0]).strip().lower() in ('1', 'true', 'yes')
         try:
@@ -5129,7 +5628,83 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json({'ok': False, 'error': str(e)}, 502)
             return
         self._json({'ok': True, 'channels': channels, 'count': len(channels),
+                    'source': load_live_config()['source'],
                     'server': server or DEFAULT_UPSTREAM_CODE})
+
+    def _live_hls_playlist(self, channel_id, q, raw_query):
+        """网页直播 HLS 播放列表：按需启动 ffmpeg 会话，并为每个分片生成签名 URL。"""
+        sid = str((q.get('hls') or [''])[0]).strip()
+        if not re.match(r'^[A-Za-z0-9_-]{4,64}$', sid):
+            self._json({'ok': False, 'error': '缺少播放会话 ID (hls)', 'code': 'bad_request'}, 400)
+            return
+        mode = str((q.get('mode') or ['copy'])[0]).strip().lower()
+        quality = str((q.get('quality') or ['high'])[0]).strip().lower()
+        server = str((q.get('server') or [''])[0]).strip()
+        try:
+            src = live_channel_source(channel_id, server=server)
+            sess = start_live_hls_session(channel_id, sid, mode, quality,
+                                          src['path'], self._cli_ip())
+            with open(sess['playlist'], encoding='utf-8', errors='replace') as f:
+                txt = f.read()
+        except VoiceCastError as e:
+            self._json({'ok': False, 'error': str(e), 'code': e.code}, e.status)
+            return
+        except Exception as e:
+            sys.stderr.write('live hls playlist failed: %s\n' % e)
+            self._json({'ok': False, 'error': '直播播放列表生成失败: %s' % e,
+                        'code': 'hls_failed'}, 502)
+            return
+        canon_query = strip_stream_auth_query(raw_query or '')
+        cid_enc = urllib.parse.quote(str(channel_id), safe='')
+        sid_enc = urllib.parse.quote(sid, safe='')
+        lines = []
+        for line in txt.splitlines():
+            s = line.strip()
+            if not s or s.startswith('#'):
+                lines.append(line)
+                continue
+            seg_path = '/live/%s/segment/%s/%s' % (cid_enc, sid_enc, urllib.parse.quote(s, safe=''))
+            sig = sign_stream_query(seg_path, canon_query)
+            qs = (canon_query + ('&' if canon_query else '') + sig) if sig else canon_query
+            lines.append(seg_path + ('?' + qs if qs else ''))
+        body = ('\n'.join(lines) + '\n').encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self._cors()
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _live_hls_segment(self, sid, seg):
+        """提供已签名访问的直播 HLS TS 分片。"""
+        sid = str(sid or '')
+        seg = str(seg or '')
+        if not re.match(r'^[A-Za-z0-9_-]{4,64}$', sid) or not re.match(r'^seg\d+\.ts$', seg):
+            self._json({'ok': False, 'error': '无效的分片地址'}, 400)
+            return
+        with LIVE_HLS_LOCK:
+            sess = LIVE_HLS_SESSIONS.get(sid)
+        fpath = os.path.join(sess['dir'], seg) if sess else ''
+        try:
+            with open(fpath, 'rb') as f:
+                body = f.read()
+        except OSError:
+            self._json({'ok': False, 'error': '分片已过期'}, 404)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'video/mp2t')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self._cors()
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def _live_cast(self, req):
         """直播投屏：频道 ID/名称 → Jellyfin PlaybackInfo → 电视直连 NAS 拉 TS 流。"""

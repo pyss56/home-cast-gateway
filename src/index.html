@@ -214,6 +214,19 @@ a{color:inherit;text-decoration:none}
 .live-card .live-logo .ph{font-size:13px;font-weight:700;color:var(--muted)}
 .live-card .live-name{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .live-card .live-grp{font-size:10px;color:var(--dim);margin-top:3px}
+.live-card .live-acts{display:flex;gap:5px;margin-top:8px}
+.live-card .live-acts .btn{flex:1;padding:5px 4px;font-size:11px;border-radius:7px}
+.live-source-bar{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.live-source-tag{background:var(--active-soft);color:var(--accent);border:1px solid var(--line);border-radius:6px;padding:2px 7px;font-weight:700}
+#livePlayerOverlay{z-index:170}
+.live-player{width:min(960px,94vw)}
+.live-player .stage{position:relative;background:#000;border-radius:10px;overflow:hidden;aspect-ratio:16/9}
+.live-player video{width:100%;height:100%;object-fit:contain;background:#000}
+.live-player .live-badge{position:absolute;top:12px;left:12px;background:rgba(240,92,106,.92);color:#fff;font-size:11px;font-weight:700;padding:4px 9px;border-radius:20px;pointer-events:none}
+.live-player .live-wait{position:absolute;inset:0;display:grid;place-items:center;color:#cbd5e1;font-size:13px;pointer-events:none;background:rgba(0,0,0,.35)}
+.live-player .bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}
+.live-player .bar .title{font-weight:700;font-size:14px;margin-right:auto}
+.live-player select{max-width:200px}
 .ep-list{display:flex;flex-direction:column;gap:8px;max-height:340px;overflow-y:auto}
 .ep{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:9px;background:var(--panel);border:1px solid var(--line);cursor:pointer;transition:.15s}
 .ep:hover{background:var(--panel2);border-color:var(--line-hi)}
@@ -504,6 +517,37 @@ button.ctrl{display:inline-flex;align-items:center;justify-content:center;gap:5p
         <span id="cfgUpstreamMsg" style="font-size:12px;color:var(--muted)"></span>
       </div>
     </div>
+    <div class="field" id="liveCfgSection" style="margin-bottom:12px;border-top:1px solid var(--line);padding-top:12px">
+      <label>电视直播源与网页播放（jsitv.m3u / Jellyfin LiveTV 双源切换）</label>
+      <div class="cfg-grid">
+        <select id="liveSrcSelect">
+          <option value="jellyfin">Jellyfin LiveTV（默认）</option>
+          <option value="m3u">m3u 配置文件（jsitv.m3u）</option>
+        </select>
+        <select id="liveLocSelect">
+          <option value="file">NAS 本地文件</option>
+          <option value="url">HTTP(S) URL</option>
+        </select>
+        <input id="liveM3uPath" placeholder="容器内 m3u 路径，如 /iptv/jsitv.m3u" autocomplete="off">
+        <input id="liveM3uUrl" placeholder="HTTP(S) m3u 地址" autocomplete="off">
+        <select id="liveHlsMode">
+          <option value="copy">网页播放：直推复制（低 CPU，延迟低）</option>
+          <option value="transcode">网页播放：QSV 转码 H.264/AAC（兼容性最好）</option>
+        </select>
+        <select id="liveHlsQuality">
+          <option value="high">网页转码 · 1080p</option>
+          <option value="mid">网页转码 · 720p</option>
+          <option value="low">网页转码 · 480p</option>
+        </select>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">
+        <button class="btn primary" id="btnLiveCfgSave">保存直播源</button>
+        <button class="btn" id="btnLiveCfgTest">测试清单</button>
+        <button class="btn" id="btnLiveCfgRefresh">立即刷新频道</button>
+        <span id="liveCfgMsg" style="font-size:12px;color:var(--muted)"></span>
+      </div>
+      <div class="hint" id="liveCfgHint">本地路径仅允许位于已授权的 iptv 目录；修改立即生效，无需重启后端。保存后到「电视直播」页刷新频道。</div>
+    </div>
     <div class="field" style="margin-bottom:10px">
       <label>后端连接状态</label>
       <div id="cfgStatus" style="background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:11px 13px;font-size:12px;color:var(--muted);line-height:1.8"></div>
@@ -598,6 +642,32 @@ button.ctrl{display:inline-flex;align-items:center;justify-content:center;gap:5p
       <button class="btn" id="btnLiveRefresh">重新搜索设备</button>
       <button class="btn primary" id="btnLiveCast">投屏播放</button>
     </div>
+  </div>
+</div>
+
+<!-- Live TV Web Player Modal -->
+<div class="overlay" id="livePlayerOverlay">
+  <div class="modal live-player">
+    <div class="modal-head"><h3 id="livePlayerTitle">◉ 直播中</h3><button class="x" id="btnLiveWebClose">✕</button></div>
+    <div class="stage">
+      <video id="liveVideo" playsinline></video>
+      <div class="live-badge">● LIVE</div>
+      <div class="live-wait" id="liveWait">正在拉取直播流…</div>
+    </div>
+    <div class="bar">
+      <span class="title" id="livePlayerName"></span>
+      <select class="ctrl compact" id="liveWebMode" title="网页播放模式">
+        <option value="copy">直推复制（低 CPU）</option>
+        <option value="transcode">转码 1080p + AAC</option>
+        <option value="mid">转码 720p + AAC</option>
+        <option value="low">转码 480p + AAC</option>
+      </select>
+      <button class="btn sm" id="btnLiveWebCast">投屏到电视</button>
+      <button class="btn sm" id="btnLiveWebRetry">重新加载</button>
+      <button class="btn sm" id="btnLiveWebFull">全屏</button>
+      <button class="btn sm" id="btnLiveWebStop">停止播放</button>
+    </div>
+    <div class="hint" style="margin-top:8px">网页直播为 HLS（约 2~6 秒延迟，不支持进度拖动）；若画面正常但无声音，请切换到转码档位（AAC 音频）。手机只做遥控时请用「投屏到电视」，电视直连 NAS 拉流。</div>
   </div>
 </div>
 
@@ -719,6 +789,7 @@ button.ctrl{display:inline-flex;align-items:center;justify-content:center;gap:5p
 
 <div class="toast" id="toast"></div>
 
+<script src="/hls.min.js"></script>
 <script>
 /* ============================================================
    绿联影库 Web 播放器 — 基于绿联影视中心 9443 的 Emby 兼容 API
@@ -735,8 +806,9 @@ let cfg=Object.assign({baseUrl:'',prefix:'',username:'',password:'',demo:true,to
 let progress=(()=>{try{return JSON.parse(localStorage.getItem(PROG_KEY)||'{}');}catch(e){return {};}})();
 let views=[], currentItems=[], currentCtx={view:'home',libraryId:null,libraryName:''}, searchTimer=null, filterLibId='', libIndex={}, libIndexPromise=null, libIndexKey='', scriptServers=[], serverFilter='', currentServerCode='', defaultServerCode='Jellyfin', serverViews={};
 let diagResults=[];
-let liveChannels=[], liveNow=null, liveChannel=null, liveTarget=null, liveBusy=false, liveFilter='';
-const LIVE_GROUP_ORDER=['4K','央视','CGTN','江苏本地','卫视','特色','其他'];
+let liveChannels=[], liveNow=null, liveChannel=null, liveTarget=null, liveBusy=false, liveFilter='', liveSource='jellyfin', liveCfg=null;
+let liveWeb={sid:'',ch:null,hls:null,mode:'copy',quality:'high'};
+const LIVE_GROUP_ORDER=['4K','央视','CGTN','江苏本地','江苏','卫视','特色','特色频道','教育','其他'];
 let playerState={item:null,episodes:null,epIndex:-1,seasonCtx:null,ms:null,hls:null,usingHls:false,mode:'direct',info:null,
   duration:0,tcStart:0,tcAt:0,pseudoFull:false,orient:'',_ctrlTimer:null,choiceStart:0};
 function getPlayPref(){try{return localStorage.getItem(PLAY_PREF_KEY)||'ask';}catch(e){return 'ask';}}
@@ -1787,24 +1859,27 @@ async function doDlnaCast(){
   finally{ dlnaBusy=false; syncDlnaUI(); }
 }
 
-/* ---------- 电视直播（频道列表 + TS 直推/转码投屏与换台；不做进度与 seek） ---------- */
+/* ---------- 电视直播（m3u / Jellyfin 双源 + 网页 HLS 播放 + DLNA 投屏；不做进度与 seek） ---------- */
 async function loadLiveView(){
   currentCtx={view:'live',libraryId:null,libraryName:''};
   renderNav();
   $$('.sidebar .nav-item[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view==='live'));
   if(cfg.demo){
     $('#content').innerHTML='<div class="section-head"><h2>电视直播</h2></div>'
-      +emptyHtml('演示模式暂无直播','连接 NAS 后端后在此显示 Jellyfin Live TV 频道，支持一键投屏与换台。');
+      +emptyHtml('演示模式暂无直播','连接 NAS 后端后在此显示直播频道，支持网页内播放与一键投屏。');
     return;
   }
   $('#content').innerHTML='<div class="section-head"><h2>电视直播</h2><span class="sub">正在加载频道…</span></div>';
   try{
     const qs=serverFilter?('?server='+encodeURIComponent(serverFilter)):'';
-    const [r,st]=await Promise.all([
+    const [r,cf,st]=await Promise.all([
       api('/api/live/channels'+qs),
+      fetch('/api/live/config',{cache:'no-store'}).then(x=>x.json()).catch(()=>({})),
       fetch('/api/cast/state',{cache:'no-store'}).then(x=>x.json()).catch(()=>({})),
     ]);
     liveChannels=r.channels||[];
+    liveSource=(r.source||(cf&&cf.config&&cf.config.source)||'jellyfin');
+    if(cf&&cf.config)liveCfg=cf.config;
     const item=String((st&&st.item)||'');
     if(item.startsWith('live-')){
       const cid=item.slice(5);
@@ -1814,35 +1889,52 @@ async function loadLiveView(){
     renderLiveView();
   }catch(e){$('#content').innerHTML=emptyHtml('频道加载失败',e.message);}
 }
+function liveLogoUrl(c){
+  if(!c.logo)return '';
+  return /^https?:\/\//i.test(c.logo)?c.logo:mediaUrl(c.logo);
+}
 function renderLiveView(){
   const q=(liveFilter||'').trim().toLowerCase();
   const list=q?liveChannels.filter(c=>c.name.toLowerCase().includes(q)||c.group.toLowerCase().includes(q)):liveChannels;
   const groups={};
   list.forEach(c=>{(groups[c.group]=groups[c.group]||[]).push(c);});
   const order=LIVE_GROUP_ORDER.concat(Object.keys(groups).filter(g=>!LIVE_GROUP_ORDER.includes(g)));
-  let h='<div class="section-head"><h2>电视直播</h2><span class="sub">'+list.length+' 个频道 · 电视直连 NAS 拉流</span></div>';
+  const srcLabel=liveSource==='m3u'?'m3u 配置文件':'Jellyfin LiveTV';
+  let h='<div class="section-head"><h2>电视直播</h2><span class="sub">'+list.length+' 个频道 · 网页内播放 / 电视直连 NAS 拉流</span></div>';
   h+='<div class="live-bar">'
-    +'<span class="live-now">'+(liveNow?'<span class="live-dot"></span>正在播放：'+esc(liveNow.name)+(liveNow.device?' · '+esc(liveNow.device):''):'当前未投屏直播')+'</span>'
+    +'<span class="live-now">'+(liveNow?'<span class="live-dot"></span>正在投屏：'+esc(liveNow.name)+(liveNow.device?' · '+esc(liveNow.device):''):'当前未投屏直播')+'</span>'
+    +'<span class="live-source-bar">直播源：<span class="live-source-tag">'+esc(srcLabel)+'</span></span>'
+    +'<button class="btn sm" id="btnLiveCfg">直播源设置</button>'
     +'<button class="btn sm" data-liveact="pause">暂停</button>'
     +'<button class="btn sm" data-liveact="resume">继续</button>'
     +'<button class="btn sm" data-liveact="stop">停止投屏</button>'
     +'<button class="btn sm" id="btnLiveReload">刷新频道</button>'
     +'</div>';
-  if(!list.length)h+=emptyHtml('没有匹配频道','试试清空搜索词，或点击「刷新频道」重新拉取 Jellyfin 直播频道。');
+  if(!list.length)h+=emptyHtml('没有匹配频道','试试清空搜索词、点击「刷新频道」，或在「直播源设置」中切换 / 测试 m3u 清单。');
   else order.forEach(g=>{
     if(!groups[g]||!groups[g].length)return;
     h+='<div class="section"><div class="section-head"><h2>'+esc(g)+'</h2><span class="sub">'+groups[g].length+' 个</span></div><div class="live-grid">'
-      +groups[g].map(c=>'<div class="live-card'+(liveNow&&liveNow.channelId===c.id?' playing':'')+'" data-live="'+esc(c.id)+'">'
-        +'<div class="live-logo">'+(c.logo?'<img loading="lazy" src="'+esc(mediaUrl(c.logo))+'" onerror="this.style.display=\'none\';this.parentNode.innerHTML=\'<div class=ph>'+esc(c.name)+'</div>\'">':'<div class="ph">'+esc(c.name)+'</div>')+'</div>'
-        +'<div class="live-name">'+esc(c.name)+'</div><div class="live-grp">'+esc(c.group)+'</div></div>').join('')
+      +groups[g].map(c=>{
+        const lu=liveLogoUrl(c);
+        const playing=(liveNow&&liveNow.channelId===c.id)||(liveWeb.ch&&liveWeb.ch.id===c.id);
+        return '<div class="live-card'+(playing?' playing':'')+'" data-live="'+esc(c.id)+'">'
+          +'<div class="live-logo">'+(lu?'<img loading="lazy" src="'+esc(lu)+'" onerror="this.style.display=\'none\';this.parentNode.innerHTML=\'<div class=ph>'+esc(c.name)+'</div>\'">':'<div class="ph">'+esc(c.name)+'</div>')+'</div>'
+          +'<div class="live-name">'+esc(c.name)+'</div><div class="live-grp">'+esc(c.group)+'</div>'
+          +'<div class="live-acts"><button class="btn sm" type="button" data-liveplay="'+esc(c.id)+'">网页看</button>'
+          +'<button class="btn sm" type="button" data-livecast="'+esc(c.id)+'">投屏</button></div></div>';
+      }).join('')
       +'</div></div>';
   });
   $('#content').innerHTML=h;
+  $$('#content [data-liveplay]').forEach(el=>el.onclick=e=>{e.stopPropagation();openLiveWebPlay(el.dataset.liveplay);});
+  $$('#content [data-livecast]').forEach(el=>el.onclick=e=>{e.stopPropagation();openLiveCast(el.dataset.livecast);});
   $$('#content [data-live]').forEach(el=>el.onclick=()=>openLiveCast(el.dataset.live));
   $$('#content [data-liveact]').forEach(el=>el.onclick=()=>liveControl(el.dataset.liveact));
   const rb=$('#btnLiveReload');if(rb)rb.onclick=()=>loadLiveView().then(()=>toast('频道列表已刷新'));
+  const cb=$('#btnLiveCfg');if(cb)cb.onclick=openLiveCfg;
 }
 async function liveControl(action){
+  if(action==='stop')stopLiveWebPlay(true);
   try{
     const r=await fetch('/api/dlna/control',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({action})});
@@ -1896,6 +1988,7 @@ async function doLiveCast(){
   if(!ctrl){toast('请先选择电视或填写控制地址');return;}
   if(!liveChannel){toast('未选择频道');return;}
   if(liveBusy)return;
+  stopLiveWebPlay(true);
   const mode=$('#liveModeSelect').value;
   const btn=$('#btnLiveCast');liveBusy=true;btn.disabled=true;btn.textContent='正在投屏…';
   try{
@@ -1915,14 +2008,140 @@ async function doLiveCast(){
   finally{liveBusy=false;btn.disabled=false;btn.textContent='投屏播放';}
 }
 
+/* ---------- 直播源配置（m3u / Jellyfin 双源，立即生效） ---------- */
+function syncLiveCfgForm(){
+  const useUrl=$('#liveLocSelect').value==='url';
+  $('#liveM3uPath').style.display=useUrl?'none':'';
+  $('#liveM3uUrl').style.display=useUrl?'':'none';
+}
+async function openLiveCfg(){
+  try{
+    const r=await fetch('/api/live/config',{cache:'no-store'});
+    const d=await r.json();
+    if(!d.ok)throw new Error(d.error||'读取直播源配置失败');
+    liveCfg=d.config;
+    $('#liveSrcSelect').value=liveCfg.source||'jellyfin';
+    $('#liveLocSelect').value=liveCfg.m3uUseUrl?'url':'file';
+    $('#liveM3uPath').value=liveCfg.m3uPath||liveCfg.defaultPath||'';
+    $('#liveM3uUrl').value=liveCfg.m3uUrl||'';
+    $('#liveHlsMode').value=liveCfg.hlsMode||'copy';
+    $('#liveHlsQuality').value=liveCfg.hlsQuality||'high';
+    $('#liveCfgMsg').textContent='';
+    $('#liveCfgHint').textContent='本地路径允许目录：'+(liveCfg.allowedDirs||[]).join('、')+'。修改立即生效，无需重启后端。';
+    syncLiveCfgForm();
+    openCfg();
+    setTimeout(()=>{const el=$('#liveCfgSection');if(el)el.scrollIntoView({behavior:'smooth',block:'center'});},60);
+  }catch(e){toast('读取直播源配置失败：'+esc(String(e)));}
+}
+function liveCfgPayload(action){
+  const useUrl=$('#liveLocSelect').value==='url';
+  return {action,source:$('#liveSrcSelect').value,
+    m3uPath:($('#liveM3uPath').value||'').trim(),
+    m3uUrl:($('#liveM3uUrl').value||'').trim(),
+    m3uUseUrl:useUrl,
+    hlsMode:$('#liveHlsMode').value,
+    hlsQuality:$('#liveHlsQuality').value};
+}
+async function saveLiveCfg(action){
+  const msg=$('#liveCfgMsg');
+  const btn={save:$('#btnLiveCfgSave'),test:$('#btnLiveCfgTest'),refresh:$('#btnLiveCfgRefresh')}[action];
+  msg.textContent='处理中…';msg.style.color='var(--muted)';
+  if(btn)btn.disabled=true;
+  try{
+    const r=await fetch('/api/live/config',{method:'POST',headers:{'Content-Type':'application/json','Sec-Fetch-Site':'same-origin'},
+      body:JSON.stringify(liveCfgPayload(action))});
+    const d=await r.json();
+    if(!d.ok)throw new Error(d.error||('HTTP '+r.status));
+    if(d.config)liveCfg=d.config;
+    if(action==='test')msg.textContent='✓ 清单可用，'+d.count+' 个频道：'+(d.sample||[]).join('、');
+    else if(action==='refresh')msg.textContent='✓ 已刷新，当前 '+d.count+' 个频道';
+    else msg.textContent='✓ 直播源已保存并生效';
+    msg.style.color='var(--ok)';
+    if(action!=='test'&&currentCtx.view==='live')loadLiveView();
+  }catch(e){msg.textContent='✕ '+e.message;msg.style.color='var(--err)';}
+  finally{if(btn)btn.disabled=false;}
+}
+
+/* ---------- 网页直播播放（HLS + 本地 hls.js，会话按需创建/回收，无进度条） ---------- */
+function liveWebPlayUrl(ch,sid,mode,quality){
+  let q='hls='+encodeURIComponent(sid)+'&mode='+encodeURIComponent(mode)+'&quality='+encodeURIComponent(quality||'high');
+  if(ch&&ch.server)q+='&server='+encodeURIComponent(ch.server);
+  return withMediaToken(mediaUrl('/live/'+encodeURIComponent(ch.id)+'/index.m3u8',q));
+}
+function liveWebWait(msg,show){
+  const el=$('#liveWait');if(!el)return;
+  el.textContent=msg||'正在拉取直播流…';
+  el.style.display=show===false?'none':'grid';
+}
+async function stopLiveWebPlay(notifyBackend){
+  const old=liveWeb;
+  liveWeb={sid:'',ch:null,hls:null,mode:'copy',quality:'high'};
+  if(old.hls){try{old.hls.destroy();}catch(e){}}
+  const v=$('#liveVideo');
+  if(v){try{v.pause();v.removeAttribute('src');v.load();}catch(e){}}
+  if(old.sid&&notifyBackend!==false){
+    fetch('/api/live/hls/stop',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({sid:old.sid})}).catch(()=>{});
+  }
+  closeModal('livePlayerOverlay');
+  if(currentCtx.view==='live')renderLiveView();
+}
+function openLiveWebPlay(cid){
+  const ch=liveChannels.find(c=>c.id===cid);
+  if(!ch){toast('未找到频道');return;}
+  stopLiveWebPlay(true);
+  const sel=$('#liveWebMode');
+  const defMode=(liveCfg&&liveCfg.hlsMode)||'copy';
+  const defQ=(liveCfg&&liveCfg.hlsQuality)||'high';
+  const mode=sel?(defMode==='transcode'?'transcode':defMode):defMode;
+  const modeVal=mode==='copy'?'copy':(defQ==='high'?'transcode':defQ);
+  if(sel)sel.value=modeVal;
+  liveWeb={sid:'w'+Date.now().toString(36)+Math.random().toString(36).slice(2,8),
+           ch:ch,hls:null,mode:modeVal==='copy'?'copy':'transcode',
+           quality:(modeVal==='mid'||modeVal==='low')?modeVal:defQ};
+  $('#livePlayerTitle').textContent='◉ 直播中 · '+ch.name;
+  $('#livePlayerName').textContent=ch.name+' · '+ch.group+' · '+(liveSource==='m3u'?'m3u':'Jellyfin');
+  liveWebWait('正在拉取直播流（首次约 3~10 秒）…',true);
+  $('#livePlayerOverlay').classList.add('open');
+  startLiveWebStream();
+  renderLiveView();
+}
+function startLiveWebStream(){
+  if(!liveWeb.ch||!liveWeb.sid)return;
+  const v=$('#liveVideo');
+  const url=liveWebPlayUrl(liveWeb.ch,liveWeb.sid,liveWeb.mode,liveWeb.quality);
+  if(liveWeb.hls){try{liveWeb.hls.destroy();}catch(e){}liveWeb.hls=null;}
+  try{v.pause();v.removeAttribute('src');v.load();}catch(e){}
+  liveWebWait('正在拉取直播流（首次约 3~10 秒）…',true);
+  if(window.Hls&&Hls.isSupported()){
+    const hls=new Hls({lowLatencyMode:true,maxBufferLength:6,backBufferLength:4,
+      manifestLoadingTimeOut:15000,manifestLoadingMaxRetry:1});
+    liveWeb.hls=hls;
+    hls.on(Hls.Events.MANIFEST_PARSED,()=>{liveWebWait('',false);v.play().catch(()=>liveWebWait('点击画面或浏览器允许后开始播放',true));});
+    hls.on(Hls.Events.ERROR,(_e,data)=>{
+      if(!data||!data.fatal)return;
+      liveWebWait('直播加载失败：'+(data.details||'网络错误')+'。可切换「转码 + AAC」或改用投屏。',true);
+    });
+    hls.loadSource(url);
+    hls.attachMedia(v);
+  }else if(v.canPlayType('application/vnd.apple.mpegurl')){
+    v.src=url;
+    v.addEventListener('loadedmetadata',()=>{liveWebWait('',false);v.play().catch(()=>{});},{once:true});
+  }else{
+    liveWebWait('当前浏览器不支持 HLS 播放，请换用 Chrome / Edge，或点击「投屏到电视」。',true);
+  }
+}
+
 /* 投屏后 Web 端停止播放：后端每次下发投屏递增 seq；
    Web 端轮询 /api/cast/state，发现新 seq 就关闭本页播放器（并保存进度），
    避免电视与浏览器同时出声 / 抢 NAS 带宽。 */
 let webCastSeq = null, webCastTimer = null;
 function stopWebPlayback(msg){
   const p=$('#player');
-  if(!p.classList.contains('open')) return false;
-  closePlayer();
+  const liveOpen=$('#livePlayerOverlay').classList.contains('open');
+  if(!p.classList.contains('open')&&!liveOpen) return false;
+  if(liveOpen)stopLiveWebPlay(true);
+  if(p.classList.contains('open'))closePlayer();
   if(msg) toast(msg);
   return true;
 }
@@ -2878,6 +3097,31 @@ function init(){
   $('#btnDlnaCast').onclick=doDlnaCast;
   $('#btnLiveRefresh').onclick=refreshLiveDevices;
   $('#btnLiveCast').onclick=doLiveCast;
+  $('#btnLiveCfgSave').onclick=()=>saveLiveCfg('save');
+  $('#btnLiveCfgTest').onclick=()=>saveLiveCfg('test');
+  $('#btnLiveCfgRefresh').onclick=()=>saveLiveCfg('refresh');
+  $('#liveLocSelect').onchange=syncLiveCfgForm;
+  $('#btnLiveWebClose').onclick=()=>stopLiveWebPlay(true);
+  $('#btnLiveWebStop').onclick=()=>stopLiveWebPlay(true);
+  $('#btnLiveWebRetry').onclick=startLiveWebStream;
+  $('#btnLiveWebFull').onclick=()=>{
+    const el=$('#livePlayerOverlay .stage');
+    if(!document.fullscreenElement){if(el.requestFullscreen)el.requestFullscreen();}
+    else if(document.exitFullscreen)document.exitFullscreen();
+  };
+  $('#liveWebMode').onchange=e=>{
+    if(!liveWeb.ch)return;
+    const v=e.target.value;
+    liveWeb.mode=v==='copy'?'copy':'transcode';
+    liveWeb.quality=(v==='mid'||v==='low')?v:'high';
+    startLiveWebStream();
+  };
+  $('#btnLiveWebCast').onclick=()=>{
+    if(!liveWeb.ch)return;
+    const ch=liveWeb.ch;
+    stopLiveWebPlay(true);
+    openLiveCast(ch.id);
+  };
   $('#btnCopyPublicLink').onclick=copyPublicCastLink;
   $('#pCast').onclick=openDlnaCast;
   $('#btnLogin').onclick=doLogin;
@@ -2915,6 +3159,7 @@ function init(){
     if(e.key==='Escape'){
       if(playerState.pseudoFull){playerState.pseudoFull=false;clearOrientSim();closeOrientPop();syncFullBtn();showPlayerControls(false);}
       else if($('#player').classList.contains('open'))closePlayer();
+      else if($('#livePlayerOverlay').classList.contains('open'))stopLiveWebPlay(true);
       else $$('.overlay.open').forEach(o=>{if(o.id!=='loginOverlay')o.classList.remove('open');});
     }
   });

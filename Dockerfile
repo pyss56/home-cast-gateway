@@ -33,7 +33,7 @@ RUN ln -sf /usr/lib/jellyfin-ffmpeg/ffmpeg /usr/bin/ffmpeg \
  && fc-cache -f >/dev/null 2>&1
 
 WORKDIR /app
-COPY src/media_server.py src/index.html ./
+COPY src/media_server.py src/index.html src/hls.min.js ./
 
 EXPOSE 18098
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
