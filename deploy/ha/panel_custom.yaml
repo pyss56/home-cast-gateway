@@ -1,0 +1,7 @@
+# 追加到 HA configuration.yaml 的 panel_custom 段（Home Assistant Container 版可用）
+  - name: media-cast-panel
+    sidebar_title: 媒体中心
+    sidebar_icon: mdi:cast
+    url_path: media-cast
+    module_url: /local/media-cast-panel.js?v=1
+    require_admin: false

@@ -10,6 +10,7 @@ __pycache__/
 .play_progress.json
 .last_cast.json
 .live_config.json
+.auth_secret
 .livehls/
 access.log
 server.log

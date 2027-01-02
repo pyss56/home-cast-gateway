@@ -25,7 +25,7 @@
 import http.server, socketserver, subprocess, re, sys, time, os, json, ssl, shutil
 import urllib.request, urllib.parse, urllib.error
 import socket, xml.etree.ElementTree as ET, threading
-import hashlib, hmac, base64, difflib, copy
+import hashlib, hmac, base64, difflib, copy, secrets
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -200,9 +200,23 @@ DLNA_STREAM_BASE = 'http://%s:%d' % (DLNA_HOST, PORT)
 # 语音投屏默认电视（可选）：填设备名子串；留空则自动在发现结果里挑电视类设备
 DLNA_DEVICE = ENV.get('DLNA_DEVICE', '').strip()
 
-# ---- 公网访问 / 鉴权（DDNS 映射后必须开启） ---------------------------------
-# WEB_PASSWORD 为空 = 不启用鉴权（仅内网/测试）；设置后页面接口与流地址都要登录或签名。
+# ---- 访问鉴权：Home Assistant 令牌 / WEB_PASSWORD / 静态 API Key -------------
+# 嵌入 HA 时由 HA 侧栏面板传入当前登录用户的 access_token，经 POST /api/ha-login
+# 向 HA 本机 /api/ 校验后签发本服务 Cookie（httpOnly），无需再单独输入口令。
+# HA_AUTH_URL 需显式配置（如 http://127.0.0.1:8123）才启用；设 0 可关闭。
+# WEB_PASSWORD 留空且 HA_AUTH_URL 启用时 = 仅接受 HA 鉴权（+ X-API-Key 供语音桥）。
+# 两者都空且 HA_AUTH_URL=0 = 不启用鉴权（仅内网/测试）。
 WEB_PASSWORD = ENV.get('WEB_PASSWORD', '').strip()
+_ha_auth_raw = ENV.get('HA_AUTH_URL', '').strip()
+HA_AUTH_URL = '' if _ha_auth_raw.lower() in ('0', 'false', 'off', 'none') else _ha_auth_raw.rstrip('/')
+# 经 HA 鉴权签发的本服务会话有效期（秒），到期后由 HA 面板重新传令牌续期
+try:
+    HA_AUTH_TOKEN_TTL = int(ENV.get('HA_AUTH_TOKEN_TTL', str(12 * 3600)) or 12 * 3600)
+except Exception:
+    HA_AUTH_TOKEN_TTL = 12 * 3600
+_HA_TOKEN_CACHE = {}       # sha256(token) -> expire_ts（HA token 校验短缓存）
+_HA_TOKEN_CACHE_TTL = 120.0
+_HA_TOKEN_LOCK = threading.Lock()
 # 公网流地址前缀，如 http://<ddns域名>:18098（电视/手机 DLNA App 直连拉流用）。
 # 留空时外部请求按请求的 Host 与协议自动推导（例如 https://<域名>）。
 PUBLIC_STREAM_BASE = ENV.get('PUBLIC_STREAM_BASE', '').strip().rstrip('/')
@@ -223,9 +237,30 @@ except Exception:
     CAST_LINK_SIGN_TTL = 2 * 3600
 if CAST_LINK_SIGN_TTL > STREAM_SIGN_TTL:
     CAST_LINK_SIGN_TTL = STREAM_SIGN_TTL
-AUTH_SECRET = ENV.get('AUTH_SECRET', '').strip() or (
-    hashlib.sha256(('ugw-session-secret:' + WEB_PASSWORD).encode('utf-8')).hexdigest()
-    if WEB_PASSWORD else '')
+# 会话/流签名密钥：优先显式 AUTH_SECRET；否则沿用 WEB_PASSWORD 派生（兼容旧会话），
+# 仅 HA 鉴权时回退 VOICE_API_KEY 或持久化在 STATE_DIR 的随机密钥。
+AUTH_SECRET = ENV.get('AUTH_SECRET', '').strip()
+if not AUTH_SECRET:
+    if WEB_PASSWORD:
+        AUTH_SECRET = hashlib.sha256(('ugw-session-secret:' + WEB_PASSWORD).encode('utf-8')).hexdigest()
+    elif VOICE_API_KEY:
+        AUTH_SECRET = hashlib.sha256(('ugw-session-secret:' + VOICE_API_KEY).encode('utf-8')).hexdigest()
+    else:
+        _secret_file = os.path.join(STATE_DIR, '.auth_secret')
+        try:
+            with open(_secret_file, encoding='utf-8') as f:
+                AUTH_SECRET = f.read().strip()
+        except FileNotFoundError:
+            AUTH_SECRET = secrets.token_hex(32)
+            try:
+                fd = os.open(_secret_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    f.write(AUTH_SECRET)
+            except FileExistsError:
+                with open(_secret_file, encoding='utf-8') as f:
+                    AUTH_SECRET = f.read().strip()
+            except Exception:
+                pass
 SESSION_TTL = 30 * 86400
 
 # 额外可识别的公网主机名（逗号分隔）；PUBLIC_STREAM_BASE 的主机名自动加入
@@ -246,7 +281,42 @@ _STREAM_QUERY_DROP = ('exp', 'sig', 'st')
 
 
 def auth_enabled():
-    return bool(WEB_PASSWORD and AUTH_SECRET)
+    return bool(AUTH_SECRET and (WEB_PASSWORD or HA_AUTH_URL))
+
+
+def verify_ha_token(token):
+    """向 Home Assistant 校验 access_token；通过返回 True，否则 False。
+
+    HA REST API 没有通用用户查询端点，权限由 HA 自身（用户/require_admin）控制；
+    这里只核验令牌是否属于当前 HA 的有效登录态。
+    """
+    if not HA_AUTH_URL or not token:
+        return False
+    token = str(token).strip()
+    if len(token) < 16 or len(token) > 4096 or any(c in token for c in '\r\n'):
+        return False
+    key = hashlib.sha256(token.encode('utf-8')).hexdigest()
+    now = time.time()
+    with _HA_TOKEN_LOCK:
+        hit = _HA_TOKEN_CACHE.get(key)
+        if hit and float(hit) > now:
+            return True
+    try:
+        hdr = {'Authorization': 'Bearer ' + token, 'Accept': 'application/json'}
+        req = urllib.request.Request(HA_AUTH_URL + '/api/', headers=hdr)
+        with urllib.request.urlopen(req, timeout=4) as r:
+            if r.status != 200:
+                return False
+            body = json.loads(r.read(4096).decode('utf-8', 'ignore'))
+        if not isinstance(body, dict) or not (body.get('message') == 'API running.' or body.get('version')):
+            return False
+        with _HA_TOKEN_LOCK:
+            _HA_TOKEN_CACHE[key] = now + _HA_TOKEN_CACHE_TTL
+        return True
+    except Exception as e:
+        sys.stderr.write('[%s] ha token verify failed: %s\n' %
+                         (time.strftime('%H:%M:%S'), type(e).__name__))
+        return False
 
 
 def _b64u(raw):
@@ -4068,6 +4138,67 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             self._json({'ok': False, 'error': '需要登录', 'code': 'unauthorized'}, 401)
 
+    def _set_session_cookie(self, tok, ttl=SESSION_TTL):
+        secure = self._scheme(self._host()) == 'https'
+        same_site = 'Lax'
+        try:
+            origin = (self.headers.get('Origin') or '').strip()
+            if origin:
+                oh = (urllib.parse.urlparse(origin).hostname or '').lower()
+                sh = (urllib.parse.urlparse(self._host()).hostname or '').lower()
+                if oh and sh and oh != sh and secure:
+                    same_site = 'None'
+        except Exception:
+            pass
+        cookie = 'ugw_auth=%s; Path=/; HttpOnly; SameSite=%s; Max-Age=%d%s' % (
+            tok, same_site, int(ttl), '; Secure' if secure else '')
+        self.send_header('Set-Cookie', cookie)
+
+    def _ha_login(self, data):
+        """用 Home Assistant 当前登录令牌换取本服务会话 Cookie。"""
+        cli = self._cli_ip()
+        if not HA_AUTH_URL:
+            self._json({'ok': False, 'error': '未启用 Home Assistant 鉴权', 'code': 'ha_auth_disabled'}, 404)
+            return
+        now = time.time()
+        with _LOGIN_LOCK:
+            rec = _LOGIN_FAILS.get(cli)
+            if rec and now - float(rec.get('ts') or 0) > 600:
+                _LOGIN_FAILS.pop(cli, None)
+                rec = None
+            if rec and int(rec.get('n') or 0) >= 10:
+                self._json({'ok': False, 'error': '尝试过于频繁，请 10 分钟后再试', 'code': 'rate_limited'}, 429)
+                return
+        try:
+            req = json.loads((data or b'{}').decode('utf-8'))
+        except Exception:
+            req = {}
+        tok = str((req or {}).get('token') or '').strip()
+        if not tok:
+            hdr = (self.headers.get('Authorization') or '').strip()
+            if hdr.lower().startswith('bearer '):
+                tok = hdr[7:].strip()
+        if not verify_ha_token(tok):
+            with _LOGIN_LOCK:
+                rec = _LOGIN_FAILS.setdefault(cli, {'n': 0, 'ts': now})
+                rec['n'] = int(rec.get('n') or 0) + 1
+            access_log(cli, 'POST', '/api/ha-login', 401, 'bad ha token')
+            self._json({'ok': False, 'error': 'Home Assistant 鉴权失败，请重新登录 HA', 'code': 'bad_ha_token'}, 401)
+            return
+        with _LOGIN_LOCK:
+            _LOGIN_FAILS.pop(cli, None)
+        sess = make_session_token(HA_AUTH_TOKEN_TTL)
+        body = json.dumps({'ok': True, 'enabled': True, 'via': 'ha'}).encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self._set_session_cookie(sess, HA_AUTH_TOKEN_TTL)
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
+        access_log(cli, 'POST', '/api/ha-login', 200, 'ok via ha')
+
     def _login(self, data):
         cli = self._cli_ip()
         now = time.time()
@@ -4091,13 +4222,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with _LOGIN_LOCK:
                 _LOGIN_FAILS.pop(cli, None)
             tok = make_session_token()
-            secure = '; Secure' if self._scheme(self._host()) == 'https' else ''
-            cookie = 'ugw_auth=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%d%s' % (tok, SESSION_TTL, secure)
             body = json.dumps({'ok': True, 'enabled': True}).encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'application/json; charset=utf-8')
             self.send_header('Content-Length', str(len(body)))
-            self.send_header('Set-Cookie', cookie)
+            self._set_session_cookie(tok, SESSION_TTL)
             self.send_header('Cache-Control', 'no-store')
             self._cors()
             self.end_headers()
@@ -4108,7 +4237,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             rec = _LOGIN_FAILS.setdefault(cli, {'n': 0, 'ts': now})
             rec['n'] = int(rec.get('n') or 0) + 1
         access_log(cli, 'POST', '/api/login', 401, 'bad password')
-        self._json({'ok': False, 'error': '口令错误', 'code': 'bad_password'}, 401)
+        err = '口令登录未启用，请从 Home Assistant 打开' if (HA_AUTH_URL and not WEB_PASSWORD) else '口令错误'
+        self._json({'ok': False, 'error': err, 'code': 'bad_password'}, 401)
 
     def _logout(self):
         body = json.dumps({'ok': True}).encode('utf-8')
@@ -4364,6 +4494,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == '/api/auth':
             authed = (not auth_enabled()) or self._cookie_auth() or self._api_key_ok()
             out = {'ok': True, 'enabled': auth_enabled(), 'authed': authed,
+                   'haAuth': bool(HA_AUTH_URL), 'passwordAuth': bool(WEB_PASSWORD),
                    'external': self._req_is_external(),
                    'publicBase': PUBLIC_STREAM_BASE, 'lanBase': DLNA_STREAM_BASE}
             if authed and auth_enabled():
@@ -4530,6 +4661,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         data = self.rfile.read(length) if length > 0 else None
         if path == '/api/login':
             self._login(data)
+            return
+        if path == '/api/ha-login':
+            self._ha_login(data)
             return
         if path == '/api/logout':
             self._logout()

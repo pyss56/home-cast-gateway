@@ -8,7 +8,8 @@
 
 - 线上部署：NAS（内网地址见部署侧 `.env`，仓库不记录）→ Docker Compose 容器 `home-cast-gateway`，宿主机构建目录 `/path/to/home-cast-gateway/`、数据目录 `/path/to/home-cast-gateway/data/`（挂载为容器 `/data`），端口 `18098`。历史 systemd 方式已移除。
 - **上游底座（2026-12-28 起）**：`UPSTREAM_MODE=jellyfin` 指向本机 Jellyfin `http://127.0.0.1:8096`（单账号，静态 API Key 只存 NAS `.env`）；绿联 Emby 兼容层 `UPSTREAM_MODE=ugreen` 保留为可回退配置，两种上游共用同一套独立鉴权与本地进度。
-- **鉴权与进度（2026-12-28 起）**：18098 自己实现访问口令与程序密钥（与绿联/Jellyfin 账号体系完全解耦）；播放进度只记在本项目 `.play_progress.json`，**不回写播放服务器**。
+- **鉴权与进度（2026-12-28 起）**：18098 自己实现访问口令、Home Assistant 令牌鉴权与程序密钥（与绿联/Jellyfin 账号体系完全解耦）；播放进度只记在本项目 `.play_progress.json`，**不回写播放服务器**。
+- **嵌入 HA（2027-01-02 起）**：以 HA 侧栏「媒体中心」面板嵌入 18098 页面，复用 HA 登录态免密进入，详见「嵌入 Home Assistant」一节。
 
 ## 职责边界：为什么还需要这层网关
 
@@ -53,6 +54,17 @@
   - `POST /api/dlna/control`：`pause`/`resume`/`stop` 对直播记录生效；`seek` 返回 400 `live_no_seek`；`stop` 终止本机直播流与 HLS 会话、释放路由器 udpxy 连接，若上游打开了 Jellyfin live stream 则调 `POST /LiveStreams/Close`。
 - **直播语义**：不写本地进度、不做自动续集、不做 seek；换台即向同一电视重新下发新频道流。语音口令「播放 CCTV-5」「换台到湖南卫视」「看江苏卫视直播」由语音桥按强频道名特征识别为 `action=live`，调用 `/api/live/cast` 并播报确认，自动匹配当前激活直播源的频道池。
 
+## 嵌入 Home Assistant（HA 登录态鉴权）
+
+Home Assistant Container 版无 Supervisor Ingress，采用 HA 原生 `panel_custom` + iframe，与 HA 已有的 3D 户型 / AI 助手面板同一套模式：
+
+1. **HA 侧栏面板**：`deploy/ha/media-cast-panel.js` 复制到 HA 数据目录 `www/media-cast-panel.js`；在 `configuration.yaml` 的 `panel_custom` 追加 `deploy/ha/panel_custom.yaml` 条目（`url_path: media-cast`、`sidebar_title: 媒体中心`、`require_admin: false`），重载 HA 前端即可。面板从 `hass.auth.data.access_token` 取当前 HA 令牌，用 `postMessage`（`targetOrigin` 精确限定媒体服务源）发给 iframe；HA 令牌刷新时再次推送。iframe 地址为 `http://<HA 同机 IP>:18098/?ha=1&haOrigin=<HA origin>`（跨主机/反代可在面板 JS 顶部改 `MEDIA_CAST_ORIGIN`）。
+2. **媒体页握手**：`src/index.html` 在 `?ha=1` 模式下校验 `event.origin === haOrigin`，收到 `ha-auth` 后向同源 `POST /api/ha-login` 提交令牌；`/api/auth` 返回 `haAuth`/`passwordAuth` 供页面决定展示 HA 等待提示还是口令框。**令牌不经 URL、不写日志、不入库**。
+3. **后端核验**：`POST /api/ha-login` 调 `verify_ha_token()` 向 `HA_AUTH_URL + '/api/'` 发送 `Authorization: Bearer <HA 令牌>` 校验（4s 超时、120s 短缓存、10 次/10 分钟限流）；通过后签发本服务 `ugw_auth` httpOnly Cookie（默认 12h，到期由 HA 面板续期），继续复用既有 Cookie / `exp/sig` 流签名 / `st` 媒体令牌 / `X-API-Key` 门禁。HA 侧栏面板本身由 HA 的用户权限与 `require_admin` 控制；HA REST API 不提供通用用户查询端点，故不做额外用户白名单。
+4. **独立配置**：`.env` 增加 `HA_AUTH_URL=http://127.0.0.1:8123`（留空或 `0` 关闭）、`HA_AUTH_TOKEN_TTL=43200`；`WEB_PASSWORD` 可留空（仅 HA 鉴权）或保留作为直连 18098 的兜底口令。`AUTH_SECRET` 未显式配置时从 `WEB_PASSWORD` → `VOICE_API_KEY` → `STATE_DIR/.auth_secret`（随机生成、0600）依次派生，确保无口令时也能签发会话与流签名。
+
+> 边界说明：HA 不是标准 OIDC/LDAP 身份提供者，这里使用的是「HA 令牌核验」而非 AD 式 SSO；如果需要跨多应用的统一身份与组权限，应在 HA 与媒体服务前部署 Authelia/Authentik/Keycloak 等 OIDC 反代。
+
 ## 目录
 
 | 路径 | 说明 |
@@ -67,16 +79,17 @@
 | `docs/api-contract.json` | 与 `../xiaomi_voice_bridge` 之间的版本化投屏接口契约（v1.2，本服务为所有者） |
 | `tests/` | 后端端到端测试（跑在 NAS 独立实例 18099 + 假 SOAP 上，不碰线上）、前端 Playwright 测试与跨项目联合契约测试 |
 | `tools/` | NAS 文件读写与远程执行封装（`nas.mjs` / `nas_get.mjs` / `nas_put.mjs`）、HA WebSocket 调用、绿联登录/上报探测脚本 |
+| `deploy/ha/` | HA 侧栏面板 `media-cast-panel.js` 与 `panel_custom.yaml` 配置样例（无隐私数据，可入库） |
 | `snapshots/` | 本地冻结的线上版本快照（已忽略，不入库），仅用于本地对比/回滚参考 |
 | `TODO.md` | 待办主清单（仅本地保留，已加入 `.gitignore` 不随仓库发布） |
 
 ## 版本状态（2027-01-02）
 
-| 位置 | media_server.py | index.html | hls.min.js |
-|---|---|---|---|
-| 线上 NAS（Docker 容器 `home-cast-gateway`） | `5d1a3300d1f6426fb0666b26a38663c5`（已上线，m3u 双源 + 网页 HLS，契约 v1.2） | `fe5932f79abd9a2a9da26a474ae5f953`（已上线，直播源配置 + 网页播放器） | `69991b6ecc5d57cf73bad5b3a1296058`（hls.js 1.6.15） |
-| `src/` 工作副本 | `5d1a3300d1f6426fb0666b26a38663c5`（与线上一致） | `fe5932f79abd9a2a9da26a474ae5f953`（与线上一致） | `69991b6ecc5d57cf73bad5b3a1296058`（与线上一致） |
-| `snapshots/` | `_live_media_server.py`（切 Jellyfin 前的线上备份）、`_media_server_current.py` | `_live_index.html`、`_index_current.html` | — |
+| 位置 | media_server.py | index.html | hls.min.js | HA 面板 JS |
+|---|---|---|---|---|
+| 线上 NAS（Docker 容器 `home-cast-gateway` + HA `panel_custom`） | `690680c2683f3a1a54bf988417f9de80`（已上线，HA 令牌鉴权 + m3u 双源 + 网页 HLS，契约 v1.2） | `db766ec792dbfb19b99bfe91f7d38d67`（已上线，HA 嵌入握手 + 直播源配置 + 网页播放器） | `69991b6ecc5d57cf73bad5b3a1296058`（hls.js 1.6.15） | `9c1558720553f9d3dda75915dc24cd0a`（HA `www/media-cast-panel.js`） |
+| `src/` / `deploy/ha/` 工作副本 | `690680c2683f3a1a54bf988417f9de80`（与线上一致） | `db766ec792dbfb19b99bfe91f7d38d67`（与线上一致） | `69991b6ecc5d57cf73bad5b3a1296058`（与线上一致） | `9c1558720553f9d3dda75915dc24cd0a`（与线上一致） |
+| `snapshots/` | `_live_media_server.py`（切 Jellyfin 前的线上备份）、`_media_server_current.py` | `_live_index.html`、`_index_current.html` | — | — |
 
 ## 部署
 
@@ -149,7 +162,7 @@ UPSTREAM_PROGRESS_REPORT=0
 语音桥对接（可选）：在 HA 配置根 `xiaomi_voice_bridge_site.json` 写入 `{"tv_cast_base": "http://<NAS_IP>:18098", "tv_cast_api_key": "<VOICE_API_KEY>"}`，重启 HA。
 
 配置只在 NAS 的数据目录 `/path/to/home-cast-gateway/data/.env`（`chmod 600`）：
-- **本项目独立鉴权**：`WEB_PASSWORD`（访问口令，空 = 不启用，仅内网测试；设置后全路由门禁 + HttpOnly Cookie + 流签名）、`VOICE_API_KEY`（语音桥/HA 程序调用 `/api/voice/cast`、`/api/live/cast`、`/api/dlna/control` 的 `X-API-Key`）、`PUBLIC_STREAM_BASE`（可选，公网流地址前缀）、`PUBLIC_HOSTS`（可选，额外公网主机名）、`STREAM_SIGN_TTL`（默认 12h，媒体流/电视投屏链接）、`CAST_LINK_SIGN_TTL`（默认 2h，公网分享链接，自动收敛不超过 `STREAM_SIGN_TTL`）、`AUTH_SECRET`（可选，留空由口令派生）
+- **本项目独立鉴权**：`HA_AUTH_URL`（可选，如 `http://127.0.0.1:8123`，启用 HA 令牌鉴权 → `/api/ha-login`）、`HA_AUTH_TOKEN_TTL`（默认 12h）、`HA_AUTH_ALLOWED_USERS`（可选 HA user id 白名单）、`WEB_PASSWORD`（访问口令，空 = 仅 HA 鉴权或不启用；设置后全路由门禁 + HttpOnly Cookie + 流签名）、`VOICE_API_KEY`（语音桥/HA 程序调用 `/api/voice/cast`、`/api/live/cast`、`/api/dlna/control` 的 `X-API-Key`）、`PUBLIC_STREAM_BASE`（可选，公网流地址前缀）、`PUBLIC_HOSTS`（可选，额外公网主机名）、`STREAM_SIGN_TTL`（默认 12h，媒体流/电视投屏链接）、`CAST_LINK_SIGN_TTL`（默认 2h，公网分享链接，自动收敛不超过 `STREAM_SIGN_TTL`）、`AUTH_SECRET`（可选，留空由口令/VOICE_API_KEY/持久化随机文件派生）
 - **页面配置上游**：设置弹窗「媒体服务器配置」可选择 `Jellyfin` / `绿联影音中心`，填写 URL、账号、密码或 Jellyfin API Key；保存前先校验连通与凭据，成功后原子更新 `.env` 并原地重启后端生效。密钥只写不回显（GET `/api/upstream` 只返回地址、账号和是否已配置密钥，留空表示沿用已保存值）；启用 `WEB_PASSWORD` 时仅网页登录态可保存，并拒绝跨站请求。
 - **上游 Jellyfin**：`UPSTREAM_MODE=jellyfin`、`JELLYFIN_BASE`、`JELLYFIN_API_KEY`（或 `JELLYFIN_PASSWORD` + `JELLYFIN_USERNAME` 账号密码登录）、`JELLYFIN_USER_ID`、`JELLYFIN_USERNAME`、`JELLYFIN_PATH_MAP`（媒体路径映射，见下）
 - **上游绿联回退**：`UPSTREAM_MODE=ugreen`、`UGREEN_BASE`、`UGREEN_USER`、`UGREEN_PASS`
@@ -169,7 +182,7 @@ Jellyfin 容器内媒体路径到运行环境可读路径的映射由部署侧 `
 
 ## 鉴权与进度设计
 
-- **身份主体独立于媒体服务器**：`WEB_PASSWORD` 与 `VOICE_API_KEY` 只属于 18098，不复用 Jellyfin 登录，也不与绿联账号绑定。浏览器登录拿 HttpOnly Cookie；`<video>` 与 DLNA 电视无法带头，改用短时效 `exp/sig` 签名 URL（`st` 媒体令牌）；语音桥走 `X-API-Key`。
+- **身份主体独立于媒体服务器**：`WEB_PASSWORD`、`HA_AUTH_URL` 与 `VOICE_API_KEY` 只属于 18098，不复用 Jellyfin 登录，也不与绿联账号绑定。浏览器可从 HA 侧栏以 HA 令牌经 `/api/ha-login` 换 HttpOnly Cookie，或用 `WEB_PASSWORD` 登录；`<video>` 与 DLNA 电视无法带头，改用短时效 `exp/sig` 签名 URL（`st` 媒体令牌）；语音桥走 `X-API-Key`。
 - **签名范围与失效**：`exp/sig` 的 HMAC 覆盖「路径 + 规范化业务查询参数（`start`/`quality`/`atrack`/`sub` 等，排序后）+ 过期时间」，改片号或改档位都会失效；`AUTH_SECRET` 由 `WEB_PASSWORD` 派生，改口令即全部旧链接作废。电视/语音投屏链接用 `STREAM_SIGN_TTL`（默认 12h，覆盖长片与自动下一集），`/api/cast/link` 复制的公网分享链接用更短的 `CAST_LINK_SIGN_TTL`（默认 2h，可在 `.env` 调小，且会带上本地续播起点）。签名链接无法单条即时撤销；`st` 媒体令牌是会话级 12h bearer，仅用于同源页面的前端直链与整季 M3U。
 - **进度只记在本项目**：`.play_progress.json` 是唯一进度源（Web 播放经 `POST /api/play/progress` 写入、DLNA/语音投屏经 `progress_tick` 写入），`GET /api/play/progress` 供 Web 启动时合并，手机与电视共享同一份续播位置。默认 `UPSTREAM_PROGRESS_REPORT=0`，不调用绿联 `/Sessions/Playing/Progress`，也不写 Jellyfin `UserData`；Jellyfin 侧已有历史只读展示。
 - **NAS 流输出进度信号**（无需播放服务器回传，也无需 DLNA 渲染器返回进度）：
@@ -199,7 +212,7 @@ Jellyfin 容器内媒体路径到运行环境可读路径的映射由部署侧 `
 - 前端：`node tests/test_cast_pref_frontend.mjs`（本地 `src/index.html` + 拦截 API，无需 NAS）；`node tests/test_webcast_frontend.mjs`（默认取本机 `http://127.0.0.1:18098/index.html`，要测线上时用 `WEB_PLAYER_URL=http://<NAS_IP>:18098 node tests/test_webcast_frontend.mjs`）。
 - 跨项目契约：`python3 tests/test_voice_bridge_contract.py`（加载真实 `tv_player.py`，含进度跳转口令与接口字段核对）。
 - 按设备投屏记录与房间控制/跳转：`python3 tests/test_dlna_last_cast.py`（离线验证 `.last_cast.json` 按设备分档持久化、旧格式迁移、按音箱房间/显式 room/显式设备定位、两个房间互不串台、无记录房间 404、无片名 seek 绝对/相对跳转、活跃会话进度优先、越界钳制、原画直推回退、无记录错误码）。
-- 签名与鉴权专项：`python3 tests/test_stream_sign.py`（自动在临时目录生成假 `.env`，纯离线验证 HMAC 覆盖路径/查询参数/过期时间、`CAST_LINK_SIGN_TTL`、401 门禁、登录 Cookie；设 `UGW_SIGN_HTTP=1` 可加跑本地 HTTP 端到端用例）。
+- 签名与鉴权专项：`python3 tests/test_stream_sign.py`（自动在临时目录生成假 `.env`，纯离线验证 HMAC 覆盖路径/查询参数/过期时间、`CAST_LINK_SIGN_TTL`、401 门禁、登录 Cookie；设 `UGW_SIGN_HTTP=1` 可加跑本地 HTTP 端到端用例）；`python3 tests/test_ha_auth.py`（假 HA 服务离线验证 `/api/ha-login`、Cookie 门禁、关闭 HA 鉴权与口令兜底、X-API-Key 兼容、令牌短缓存）。
 - 页面配置上游：`python3 tests/test_upstream_config.py`（离线假上游验证 `.env` 原子更新/备份、Jellyfin API Key 与账号密码、绿联账号密码校验、`/api/upstream` GET 不泄露密钥、错误凭据不落盘）。
 - 多服务器按编码：`python3 tests/test_multi_upstream.py`（离线假上游验证 `UPSTREAM_SERVERS` 多服务器解析与旧单服务器兼容、协议名唯一性规则、`X-Upstream-Code` 与 `?server=` 路由、`/api/upstream` 增删改默认与密钥不回显）。
 - 电视直播（Jellyfin 链路）：`python3 tests/test_live_tv.py`（离线假上游 + 假渲染器验证频道规范化与分组、PlaybackInfo 单播源提取、TS 直推、QSV 转码命令、直播投屏与按房间记录、seek 拒绝、stop 释放会话、不写本地进度）。

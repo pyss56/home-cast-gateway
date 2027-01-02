@@ -675,7 +675,7 @@ button.ctrl{display:inline-flex;align-items:center;justify-content:center;gap:5p
 <div class="overlay" id="loginOverlay" style="z-index:300">
   <div class="modal" style="max-width:360px">
     <div class="modal-head"><h3>输入访问口令</h3></div>
-    <div class="note" style="margin-bottom:12px">该播放服务已开启公网访问保护，请输入 .env 中 WEB_PASSWORD 设置的访问口令。</div>
+    <div class="note" id="loginNote" style="margin-bottom:12px">该播放服务已开启公网访问保护，请输入 .env 中 WEB_PASSWORD 设置的访问口令。</div>
     <div class="field" style="margin-bottom:10px"><label>访问口令</label><input id="loginPassword" type="password" autocomplete="current-password"></div>
     <div class="note" id="loginError" style="color:var(--err);margin-bottom:10px;display:none"></div>
     <div class="modal-foot"><button class="btn primary" id="btnLogin">登录</button></div>
@@ -983,14 +983,15 @@ function saveCfg(){localStorage.setItem(CFG_KEY,JSON.stringify(cfg));}
 try{if(location.port==='18098'){if(cfg.baseUrl!==''||cfg.prefix!==''){cfg.baseUrl='';cfg.prefix='';saveCfg();}}}catch(e){}
 /* ---------- 访问鉴权（DDNS 公网访问时启用） ---------- */
 const _origFetch=window.fetch.bind(window);
-let authState={enabled:false,authed:true,external:false,publicBase:'',mediaToken:''};
+let authState={enabled:false,authed:true,external:false,publicBase:'',mediaToken:'',haAuth:false,passwordAuth:false};
 async function refreshAuth(){
   try{
     const r=await _origFetch('/api/auth',{cache:'no-store'});
     const d=await r.json();
     if(d&&d.ok){
       authState={enabled:!!d.enabled,authed:!!d.authed,external:!!d.external,
-        publicBase:d.publicBase||'',mediaToken:d.mediaToken||authState.mediaToken||''};
+        publicBase:d.publicBase||'',mediaToken:d.mediaToken||authState.mediaToken||'',
+        haAuth:!!d.haAuth,passwordAuth:!!d.passwordAuth};
     }
   }catch(e){}
   return authState;
@@ -1005,7 +1006,51 @@ function showLogin(msg){
   ov.classList.add('open');
   const err=$('#loginError');
   if(msg){err.textContent=msg;err.style.display='block';}else err.style.display='none';
-  setTimeout(()=>{const i=$('#loginPassword');if(i)i.focus();},120);
+  const pw=$('#loginPassword'), btn=$('#btnLogin'), note=$('#loginNote');
+  if(pw)pw.disabled=!authState.passwordAuth;
+  if(btn)btn.disabled=!authState.passwordAuth;
+  if(note)note.textContent=authState.passwordAuth
+    ? '该播放服务已开启访问保护：从 Home Assistant 侧栏打开可免密进入，也可输入 .env 中 WEB_PASSWORD 设置的访问口令。'
+    : '该播放服务使用 Home Assistant 鉴权，请从 Home Assistant 侧栏「媒体中心」打开。';
+  setTimeout(()=>{const i=$('#loginPassword');if(i&&authState.passwordAuth)i.focus();},120);
+}
+/* 嵌入 Home Assistant 侧栏（?ha=1&haOrigin=...）：接收 HA 面板 postMessage 传来的
+   当前登录令牌，向同源 /api/ha-login 换取 httpOnly 会话 Cookie；令牌不进 URL/日志。 */
+let haHandshakeDone=false;
+function initHaAuth(haOrigin){
+  let origin='';
+  try{const u=new URL(haOrigin);if(u.protocol==='http:'||u.protocol==='https:')origin=u.origin;}catch(e){}
+  if(!origin)return false;
+  const submit=async(token)=>{
+    if(haHandshakeDone||!token)return;
+    haHandshakeDone=true;
+    try{
+      const r=await _origFetch('/api/ha-login',{method:'POST',headers:{'Content-Type':'application/json'},
+        credentials:'same-origin',body:JSON.stringify({token})});
+      const d=await r.json().catch(()=>({ok:false}));
+      if(d&&d.ok){
+        const a=await refreshAuth();
+        if(a.authed){location.reload();return;}
+      }
+      haHandshakeDone=false;
+      const err=$('#loginError');
+      if(err){err.textContent=(d&&d.error)||'Home Assistant 鉴权失败，请重新登录 HA';err.style.display='block';}
+    }catch(e){
+      haHandshakeDone=false;
+      const err=$('#loginError');
+      if(err){err.textContent='HA 鉴权请求失败：'+e.message;err.style.display='block';}
+    }
+  };
+  window.addEventListener('message',ev=>{
+    if(ev.origin!==origin)return;
+    const d=ev.data||{};
+    if(d.type==='ha-auth'&&typeof d.token==='string'&&d.token)submit(d.token);
+  });
+  /* 面板已加载时主动通知父窗口可以发送令牌（兼容 iframe 先于监听就位的竞态） */
+  if(window.parent&&window.parent!==window){
+    try{window.parent.postMessage({type:'ha-ready'},origin);}catch(e){}
+  }
+  return true;
 }
 async function doLogin(){
   const inp=$('#loginPassword'),err=$('#loginError'),btn=$('#btnLogin');
@@ -1025,8 +1070,9 @@ window.fetch=async function(input,init){
   const r=await _origFetch(input,init);
   try{
     const u=typeof input==='string'?input:((input&&input.url)||'');
-    if(r.status===401&&!/\/api\/(?:login|auth|logout)\b/.test(u)){
-      refreshAuth().then(a=>{if(a.enabled&&!a.authed)showLogin('登录已失效，请重新输入口令');});
+    if(r.status===401&&!/\/api\/(?:login|ha-login|auth|logout)\b/.test(u)){
+      refreshAuth().then(a=>{if(a.enabled&&!a.authed)showLogin(a.haAuth&&!a.passwordAuth
+        ?'登录已失效，请从 Home Assistant 侧栏重新打开':'登录已失效，请重新输入口令');});
     }
   }catch(e){}
   return r;
@@ -3150,9 +3196,15 @@ function init(){
   setCastPref({});
   setModeIcon(castPref.mode!=='direct');
   setupPlayerEvents();renderStatus();renderNav();initWebCastWatch();
-  // 先探测访问鉴权（公网访问需先登录），再向同源后端 /api/config 取连接信息并加载首页
+  // 嵌入 HA 时先挂起令牌监听；先探测访问鉴权（公网访问需先登录），再向同源后端 /api/config 取连接信息并加载首页
+  const haParams=new URLSearchParams(location.search);
+  const haMode=haParams.get('ha')==='1'&&initHaAuth(haParams.get('haOrigin')||'');
   refreshAuth().then(a=>{
-    if(a.enabled&&!a.authed){showLogin();return;}
+    if(a.enabled&&!a.authed){
+      showLogin('');
+      if(haMode){const note=$('#loginNote');if(note)note.textContent='正在通过 Home Assistant 鉴权…';}
+      return;
+    }
     bootstrap().finally(()=>{renderStatus();loadHome();});
   });
   document.addEventListener('keydown',e=>{
